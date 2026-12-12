@@ -317,6 +317,17 @@ final class AudioPipelineCoordinator {
     _refreshSharedTranscriptsAfterExport = enabled;
   }
 
+  Future<SpeechModelDefinition> startupModel(
+    SpeechModelDefinition preferred,
+  ) async {
+    try {
+      return await _modelStore.startupModel(preferred);
+    } on Exception {
+      // Initialization handles storage errors and publishes recovery guidance.
+      return preferred;
+    }
+  }
+
   Future<void> initialize({
     SpeechModelDefinition? transcriptionModel,
     AudioSystem? system,

@@ -179,7 +179,7 @@ final class TranscriptionSupervisor {
       <String, Object>{
         'events': _events!.sendPort,
         'model': model.toMessage(),
-        'providers': providers,
+        'providers': model.definition.providersFor(providers),
       },
       debugName: 'workbench-transcription',
       errorsAreFatal: true,
@@ -512,6 +512,17 @@ void _transcriptionWorker(Map<String, Object> bootstrap) {
 
   sherpa.OfflineRecognizer createRecognizer(String provider) {
     final modelConfig = switch (architecture) {
+      'cohereTranscribe' => sherpa.OfflineModelConfig(
+        cohereTranscribe: sherpa.OfflineCohereTranscribeModelConfig(
+          encoder: encoder,
+          decoder: decoder,
+          language: 'en',
+          useItn: false,
+        ),
+        tokens: tokens,
+        numThreads: 2,
+        provider: provider,
+      ),
       'whisper' => sherpa.OfflineModelConfig(
         whisper: sherpa.OfflineWhisperModelConfig(
           encoder: encoder,

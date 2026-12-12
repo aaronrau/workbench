@@ -48,6 +48,13 @@ native runtime. The patch enables the NNAPI execution-provider registration
 path and disables NNAPI's reference-CPU device. The Apache-2.0 license is
 included beside the vendored package.
 
+The arm64 runtime incorporates the
+[Sherpa-ONNX Cohere v2 decoder changes](https://github.com/k2-fsa/sherpa-onnx/pull/4481)
+under Apache 2.0. The Android arm64 default
+[Cohere Transcribe 2 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+model is licensed under Apache 2.0 and downloaded separately as a
+[Sherpa-ONNX INT8 conversion](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models).
+
 Sherpa-ONNX dynamically links
 [ONNX Runtime](https://github.com/microsoft/onnxruntime) `1.27.0`, licensed
 under the MIT License. Its license is included beside the vendored package.

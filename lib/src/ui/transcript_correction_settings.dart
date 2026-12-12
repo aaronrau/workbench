@@ -87,7 +87,7 @@ final class _TranscriptCorrectionSettingsState
         Text('Transcript correction', style: theme.textTheme.titleSmall),
         const SizedBox(height: 4),
         Text(
-          'Gemma 4 E4B corrects each saved Parakeet transcript in a separate '
+          'Gemma 4 E4B corrects saved transcripts in a separate '
           'Android process. The original text is always preserved.',
           style: theme.textTheme.bodyMedium,
         ),

@@ -3,7 +3,13 @@
 Status: hardware-verified on 2026-07-25 with a physical G2 pair
 and an R1 ring. No firmware was modified.
 
-## Conclusion
+**2026-12-12 update.** This report preserves the July observations. Even
+has since documented [hold and release events][device-apis] and changed the
+[Menu gesture][menu] on firmware 2.2.9+. See the
+[G2 firmware control research](G2_FIRMWARE_CONTROL.md) for what still needs
+verification on Work Bench's direct Bluetooth connection.
+
+## Conclusion on the tested firmware
 
 A true R1 long-press down/up stream and an active EvenHub page are not
 available together through the interfaces currently exposed by the tested G2
@@ -25,10 +31,9 @@ publish.
 
 ## Evidence
 
-### Public EvenHub contract
+### Public EvenHub contract at the time of testing
 
-The current [EvenHub Device APIs documentation][device-apis] lists exactly
-four touch events for both G2 and R1:
+The EvenHub Device APIs listed four touch events for both G2 and R1 in July.
 
 | Event | Value |
 | --- | ---: |
@@ -37,12 +42,11 @@ four touch events for both G2 and R1:
 | `SCROLL_BOTTOM_EVENT` | 2 |
 | `DOUBLE_CLICK_EVENT` | 3 |
 
-There is no public long-press event. `isEventCapture` selects the text or list
-container that receives those events; it is not a gesture subscription mask.
+At the time there was no public long-press event. `isEventCapture` selects
+the text or list container that receives input.
 
-Even's [Menu documentation][menu] separately specifies that a one-second hold
-on either the glasses or R1 opens the global Menu from any interface. These
-contracts explain the observed Daily/Hub behavior.
+Even's [Menu documentation][menu] describes a one-second hold on the glasses
+or R1 for firmware earlier than 2.2.9. That matches the observed behavior.
 
 ### Physical Terminal trace
 
@@ -132,17 +136,18 @@ Terminal and Hub cannot own the foreground together.
   recovery but is not a supported way to suppress the global Menu and cannot
   synthesize release timing.
 
-## What would make exact Hub hold possible
+## Options identified in July
 
-Even Realities would need to expose one of these without switching the active
-surface:
+The original analysis identified three ways to deliver both edges while
+keeping the Hub page active.
 
 1. `LONG_PRESS_START` and `LONG_PRESS_STOP` in the EvenHub OS event enum;
 2. an option to route Terminal voice-input events to the active Hub app; or
 3. a supported R1 direct-input/HID stream with exclusive controller handoff.
 
-Until then, use double press for reliable Hub interaction or Terminal for true
-hold-to-talk.
+Even now documents the first option as `LONG_PRESS_EVENT` and
+`LONG_PRESS_RELEASE_EVENT`. On the hardware tested in July, double press was
+the reliable Hub interaction and Terminal provided true hold-to-talk.
 
 [device-apis]: https://hub.evenrealities.com/docs/build/device-apis
 [device-apis-audio]: https://hub.evenrealities.com/docs/build/device-apis#audio

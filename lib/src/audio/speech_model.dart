@@ -1,4 +1,6 @@
-enum SpeechModelArchitecture { whisper, nemoCtc, transducer }
+import 'dart:ffi' show Abi;
+
+enum SpeechModelArchitecture { whisper, nemoCtc, transducer, cohereTranscribe }
 
 final class SpeechModelDefinition {
   const SpeechModelDefinition({
@@ -32,6 +34,16 @@ final class SpeechModelDefinition {
   final String? joinerFile;
   final String? joinerSha256;
   final String? bundledAssetDirectory;
+
+  // Only the vendored Android arm64 runtime understands the v2 prompt.
+  bool supportsAbi(Abi abi) =>
+      architecture != SpeechModelArchitecture.cohereTranscribe ||
+      abi == Abi.androidArm64;
+
+  List<String> providersFor(List<String> candidates) =>
+      architecture == SpeechModelArchitecture.cohereTranscribe
+      ? const ['cpu']
+      : candidates;
 }
 
 const tinyWhisperModel = SpeechModelDefinition(
@@ -80,13 +92,29 @@ const parakeet06bModel = SpeechModelDefinition(
       'd58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d',
 );
 
+const cohereTranscribe2NanoModel = SpeechModelDefinition(
+  id: 'cohere-transcribe-2-nano',
+  displayName: 'Cohere Transcribe 2 Nano',
+  architecture: SpeechModelArchitecture.cohereTranscribe,
+  encoderFile: 'cohere-encoder.int8.onnx',
+  encoderSha256:
+      '7625f9d004119645e2060e4838ac89eeece62b7908d69b210a4d33af56723104',
+  decoderFile: 'cohere-decoder.int8.onnx',
+  decoderSha256:
+      '2cf352c3c11f894d5bee528a5adbaa66751dd541655996085e3fb0d7a52ed706',
+  tokensFile: 'tokens.txt',
+  tokensSha256:
+      '21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899',
+);
+
 const availableSpeechModels = <SpeechModelDefinition>[
+  cohereTranscribe2NanoModel,
   parakeet06bModel,
   parakeet110mModel,
   tinyWhisperModel,
 ];
 
-const defaultSpeechModelId = 'parakeet-0.6b';
+const defaultSpeechModelId = 'cohere-transcribe-2-nano';
 
 const configuredSpeechModelId = String.fromEnvironment(
   'WORKBENCH_STT_MODEL',
@@ -103,13 +131,19 @@ SpeechModelDefinition configuredSpeechModel() {
   );
 }
 
-SpeechModelDefinition defaultSpeechModel() => configuredSpeechModel();
+SpeechModelDefinition defaultSpeechModel({Abi? abi}) {
+  final configured = configuredSpeechModel();
+  return configured.supportsAbi(abi ?? Abi.current())
+      ? configured
+      : parakeet06bModel;
+}
 
 SpeechModelDefinition? speechModelForId(String? id) {
   return switch (id?.trim().toLowerCase()) {
     'tiny-whisper' || 'tiny' || 'whisper' => tinyWhisperModel,
     'parakeet-110m' || 'parakeet110m' || '110m' => parakeet110mModel,
     'parakeet-0.6b' || 'parakeet-06b' || '0.6b' => parakeet06bModel,
+    'cohere-transcribe-2-nano' => cohereTranscribe2NanoModel,
     _ => null,
   };
 }

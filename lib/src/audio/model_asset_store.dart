@@ -31,11 +31,53 @@ final class ModelAssetStore {
     AssetBundle? bundle,
     Future<Directory> Function() supportDirectory =
         getApplicationSupportDirectory,
+    Future<Directory?> Function()? modelInbox,
   }) : _bundle = bundle ?? rootBundle,
+       _modelInbox =
+           modelInbox ??
+           (Platform.isAndroid ? getExternalStorageDirectory : null),
        _supportDirectory = supportDirectory;
 
   final AssetBundle _bundle;
   final Future<Directory> Function() _supportDirectory;
+  final Future<Directory?> Function()? _modelInbox;
+
+  // Keep upgrades usable before the separately distributed Nano files arrive.
+  // Only select a candidate here. Preparation still verifies every file.
+  Future<SpeechModelDefinition> startupModel(
+    SpeechModelDefinition preferred,
+  ) async {
+    if (preferred != cohereTranscribe2NanoModel) return preferred;
+    final support = await _supportDirectory();
+    final root = '${support.path}/workbench/models';
+    for (final model in [preferred, parakeet06bModel, parakeet110mModel]) {
+      final files = [
+        model.tokensFile,
+        ?model.modelFile,
+        ?model.encoderFile,
+        ?model.decoderFile,
+        ?model.joinerFile,
+      ];
+      var complete = true;
+      for (final name in files) {
+        if (await File('$root/${model.id}/$name').exists()) continue;
+        if (model == preferred && await _inboxFile(model, name) != null) {
+          continue;
+        }
+        complete = false;
+        break;
+      }
+      if (complete) return model;
+    }
+    return tinyWhisperModel;
+  }
+
+  Future<File?> _inboxFile(SpeechModelDefinition model, String name) async {
+    final inbox = await _modelInbox?.call();
+    if (inbox == null) return null;
+    final file = File('${inbox.path}/model-import/${model.id}/$name');
+    return await file.exists() ? file : null;
+  }
 
   Future<String> prepareVad({required ModelStageStatus onStatus}) async {
     final support = await _supportDirectory();
@@ -111,7 +153,11 @@ final class ModelAssetStore {
     await directory.create(recursive: true);
     final bundled = definition.bundledAssetDirectory;
 
-    Future<File> prepareFile(String fileName, String sha256Hex, String label) {
+    Future<File> prepareFile(
+      String fileName,
+      String sha256Hex,
+      String label,
+    ) async {
       if (bundled != null) {
         return _stage(
           asset: '$bundled/$fileName',
@@ -121,8 +167,17 @@ final class ModelAssetStore {
           label: label,
         );
       }
+      final file = File('${directory.path}/$fileName');
+      if (definition.architecture == SpeechModelArchitecture.cohereTranscribe &&
+          !await file.exists()) {
+        final source = await _inboxFile(definition, fileName);
+        if (source != null) {
+          onStatus('Installing $label…');
+          await _importModelFile(source, file, sha256Hex, label);
+        }
+      }
       return _verifyPreinstalled(
-        file: File('${directory.path}/$fileName'),
+        file: file,
         sha256Hex: sha256Hex,
         onStatus: onStatus,
         label: label,
@@ -171,6 +226,35 @@ final class ModelAssetStore {
       decoder: decoder?.path,
       joiner: joiner?.path,
     );
+  }
+
+  // Release builds cannot use run-as. Only publish an app-private copy after
+  // hashing it against the compiled manifest. Never load a graph from the inbox.
+  Future<void> _importModelFile(
+    File source,
+    File target,
+    String sha256Hex,
+    String label,
+  ) async {
+    final partial = File('${target.path}.part');
+    try {
+      await source.copy(partial.path);
+      if ((await sha256.bind(partial.openRead()).first).toString() !=
+          sha256Hex) {
+        throw StateError('$label failed integrity validation.');
+      }
+      await partial.rename(target.path);
+      await File(
+        '${target.path}.verified',
+      ).writeAsString(sha256Hex, flush: true);
+      try {
+        await source.delete();
+      } on FileSystemException {
+        // Losing access to the inbox cannot invalidate the private copy.
+      }
+    } finally {
+      if (await partial.exists()) await partial.delete();
+    }
   }
 
   Future<File> _stage({

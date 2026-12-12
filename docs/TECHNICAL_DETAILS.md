@@ -154,8 +154,9 @@ The microphone notification format observed in MentraOS and on hardware is:
 
 The app journals compressed LC3, decodes it to 16 kHz PCM with Google liblc3,
 segments speech with Silero VAD, and transcribes saved segments locally with a
-selected Sherpa-ONNX backend: Tiny Whisper, Parakeet 110M CTC, or Parakeet 0.6B
-transducer. No audio or transcript is uploaded. The display still uses the LC3
+selected Sherpa-ONNX backend. Options include Tiny Whisper, Parakeet 110M CTC,
+Parakeet 0.6B transducer and Cohere Transcribe 2 Nano on Android arm64.
+Recognition runs locally. The display still uses the LC3
 spectral global-gain index so rendering never waits for the decoder or models.
 
 The on-glasses pulse is a codec-level loudness proxy rather than a
@@ -183,9 +184,10 @@ reception.
 The app exposes one supported route: **Tri-Sync**. During pairing, the phone
 briefly authenticates to the R1 management GATT service and asks it to link to
 the G2 right lens. It then releases the temporary phone connection. Hub
-receives the gestures firmware forwards: tap, double-tap, swipe up, and swipe
-down. Hold is consumed by the global Menu and can only be inferred from
-surrounding activity/lifecycle events.
+receives taps, double-taps and swipes. On the firmware tested in July, a hold
+opened the global Menu. Work Bench still infers holds from activity and page
+events. The [newer Hub hold and release events](G2_FIRMWARE_CONTROL.md)
+remain unverified on this direct BLE path.
 
 Direct phone input is not an app mode. Testing showed that enabling TouchPad
 reporting on the management GATT service did not emit an exclusive gesture
@@ -251,8 +253,8 @@ batches and refreshes only while that text tab is selected.
 - `lib/src/audio/vad_worker.dart` — Silero VAD, pre/post-roll, and atomic WAVs.
 - `lib/src/audio/nnapi_attestation.dart` — disposable ONNX Runtime profiles
   that prove hardware-only NNAPI node assignment before a provider is labeled.
-- `lib/src/audio/speech_model.dart` — verified STT definitions, Parakeet 0.6B
-  default, and runtime model resolution.
+- `lib/src/audio/speech_model.dart` — verified STT definitions, the Android
+  arm64 Nano default and runtime model resolution.
 - `lib/src/audio/speech_model_preferences.dart` — persisted Tools selection.
 - `lib/src/audio/transcription_worker.dart` — selected STT isolate and durable
   transcription job ledger.

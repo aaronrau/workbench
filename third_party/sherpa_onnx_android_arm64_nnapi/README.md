@@ -28,8 +28,13 @@ the host process on that input, which can repeatedly crash the app when a
 durable conversation job resumes. The patch preserves valid speaker indexes
 and progress callbacks, and returns an empty result if no embeddings survive.
 
+The `cohere-transcribe-2-nano.patch` backports the v2 model metadata,
+prompt and decoding changes from [Sherpa-ONNX #4481](https://github.com/k2-fsa/sherpa-onnx/pull/4481)
+to this pinned runtime. It preserves the existing C API and v1 prompt.
+Work Bench runs Nano on CPU only.
+
 The application does not claim NNAPI merely because a session initializes.
-Each VAD and transcription model is warmed up with ONNX Runtime profiling, and
+Each NNAPI candidate is warmed up with ONNX Runtime profiling, and
 `nnapi` is accepted only when the profile contains at least one node assigned
 to `NnapiExecutionProvider`. A zero-node or unreadable profile falls back to
 the normal Sherpa CPU provider.

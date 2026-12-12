@@ -7,7 +7,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPOSITORY_MODEL_ROOT=$SCRIPT_DIR/../models/stt
 
 usage() {
-  echo "Usage: $0 [--device ANDROID_SERIAL] {parakeet-110m|parakeet-0.6b}" >&2
+  echo "Usage: $0 [--device ANDROID_SERIAL] {parakeet-110m|parakeet-0.6b|cohere-transcribe-2-nano}" >&2
 }
 
 if [ "${1:-}" = "--device" ]; then
@@ -71,6 +71,12 @@ if ! adb_target shell pm path "$PACKAGE" >/dev/null 2>&1; then
 fi
 
 case "$MODEL_ID" in
+  cohere-transcribe-2-nano)
+    ARCHIVE_DIR_NAME=sherpa-onnx-cohere-transcribe-2.0-nano-int8
+    MODEL_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$ARCHIVE_DIR_NAME.tar.bz2
+    ARCHIVE_SHA256=9ebcb7a6e2717f685111d515e39e872bc54e9c2bd45c2b16a52e8b619b9cafb3
+    MODEL_FILES="cohere-encoder.int8.onnx cohere-decoder.int8.onnx tokens.txt"
+    ;;
   parakeet-110m)
     MODEL_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8.tar.bz2
     ARCHIVE_DIR_NAME=sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8
@@ -104,12 +110,21 @@ else
     }
     curl --fail --location --retry 5 --retry-all-errors \
       --continue-at - --output "$ARCHIVE" "$MODEL_URL"
+    if [ -n "${ARCHIVE_SHA256:-}" ]; then
+      printf '%s  %s\n' "$ARCHIVE_SHA256" "$ARCHIVE" | sha256sum --check --status
+    fi
     tar -xjf "$ARCHIVE" -C "$MODEL_CACHE"
   fi
 fi
 
 expected_hash() {
   case "$1" in
+    cohere-encoder.int8.onnx)
+      echo 7625f9d004119645e2060e4838ac89eeece62b7908d69b210a4d33af56723104
+      ;;
+    cohere-decoder.int8.onnx)
+      echo 2cf352c3c11f894d5bee528a5adbaa66751dd541655996085e3fb0d7a52ed706
+      ;;
     model.int8.onnx)
       echo 9177a9146cf32ee0cc8152276ef95116f312018d316be37ccf57f7efea81fc1a
       ;;
@@ -123,7 +138,9 @@ expected_hash() {
       echo 3164c13fc2821009440d20fcb5fdc78bff28b4db2f8d0f0b329101719c0948b3
       ;;
     tokens.txt)
-      if [ "$MODEL_ID" = "parakeet-110m" ]; then
+      if [ "$MODEL_ID" = "cohere-transcribe-2-nano" ]; then
+        echo 21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899
+      elif [ "$MODEL_ID" = "parakeet-110m" ]; then
         echo 450e56bd2f036fe5b6aa821865838cc5aa9d8b0106134ce9a9ba0664abe6cd10
       else
         echo d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d
@@ -148,6 +165,26 @@ for file in $MODEL_FILES; do
   printf '%s  %s\n' "$(expected_hash "$file")" "$SOURCE_DIR/$file" |
     sha256sum --check --status
 done
+
+if [ "$MODEL_ID" = "cohere-transcribe-2-nano" ] &&
+  ! adb_target shell run-as "$PACKAGE" true >/dev/null 2>&1; then
+  import_root="/sdcard/Android/data/$PACKAGE/files/model-import"
+  inbox="$import_root/$MODEL_ID"
+  adb_target shell mkdir -p "$inbox"
+  # Some phones leave these two new directories owned by shell. Under the
+  # app's restricted files directory, let the app traverse and consume them.
+  adb_target shell chmod 711 "$import_root"
+  adb_target shell chmod 733 "$inbox"
+  for file in $MODEL_FILES; do
+    adb_target push "$SOURCE_DIR/$file" "$inbox/$file.part" >/dev/null
+    adb_target shell chmod 644 "$inbox/$file.part"
+    actual=$(adb_target shell sha256sum "$inbox/$file.part" | awk '{print $1}')
+    [ "$actual" = "$(expected_hash "$file")" ] || exit 1
+    adb_target shell mv "$inbox/$file.part" "$inbox/$file"
+  done
+  echo "Nano is ready for first launch or selection under Tools."
+  exit 0
+fi
 
 REMOTE_TMP=/data/local/tmp/workbench-"$MODEL_ID"
 adb_target shell mkdir -p "$REMOTE_TMP"

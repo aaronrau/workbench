@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -762,7 +763,9 @@ base class WearableController extends ChangeNotifier
   String? get correctionConfigValidationError =>
       _audioPipeline.correctionConfigValidationError;
   bool get hasWearableSession => _hasWearableSession;
-  List<SpeechModelDefinition> get speechModels => availableSpeechModels;
+  List<SpeechModelDefinition> get speechModels => availableSpeechModels
+      .where((model) => model.supportsAbi(Abi.current()))
+      .toList(growable: false);
   String get selectedSpeechModelId => _selectedSpeechModel.id;
   String get selectedSpeechModelName => _selectedSpeechModel.displayName;
   bool get isSwitchingSpeechModel => _audioPipeline.isSwitchingModel;
@@ -1014,6 +1017,9 @@ base class WearableController extends ChangeNotifier
       // An optional display setting cannot prevent audio startup.
     }
     try {
+      _selectedSpeechModel = await _audioPipeline.startupModel(
+        _selectedSpeechModel,
+      );
       await _audioPipeline.initialize(
         transcriptionModel: _selectedSpeechModel,
         system: selectedSystem,
@@ -1241,6 +1247,9 @@ base class WearableController extends ChangeNotifier
     final model = speechModelForId(modelId);
     if (model == null) {
       throw ArgumentError.value(modelId, 'modelId', 'Unknown speech model');
+    }
+    if (!model.supportsAbi(Abi.current())) {
+      throw UnsupportedError('This speech model requires Android arm64.');
     }
     if (model.id == _selectedSpeechModel.id && startup.isReady) {
       return;

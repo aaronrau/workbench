@@ -64,21 +64,19 @@ G2 operating system still owns the global Menu and other system surfaces.
 | Keep tap and double-tap from stopping audio | Yes; tap commits a queued display item, opens history, or checks in on the selected agent, and double-tap requests the last sent agent's update |
 | Show tap and swipe; use double-tap for an agent update | Yes |
 | Show long press | Inferred from R1 activity and Hub lifecycle evidence |
-| Receive real long-press down/up in Hub | No; available only in Terminal mode |
-| Disable the native global Menu | No; firmware reserves hold for the Menu |
+| Receive real long-press down/up in Hub | Unverified over direct BLE on newer firmware. The original test saw both events only in Terminal. |
+| Disable the native global Menu | Work Bench cannot disable it on stock firmware. |
 | Guarantee the Hub page never exits | No; native system UI has priority |
 | Control R1 directly from the phone | Not exposed; tested management GATT did not emit gestures |
 | Decode and transcribe G2 audio on iOS | Not yet; the native LC3 bridge is currently Android-only |
 | Run indefinitely in the background | Android is best-effort; iOS cannot guarantee this |
 
-The fundamental limitation is that Daily/Hub mode publishes tap, double-tap,
-and swipe, while the G2 firmware consumes hold as the global Menu command.
-Terminal mode exposes real hold start/stop events, but Terminal and an EvenHub
-page cannot own the foreground simultaneously.
-
-See the [hardware-verified Hub/Terminal long-press analysis](docs/G2_R1_HUB_LONG_PRESS.md)
-for protocol traces, approaches tested, and what Even Realities would need to
-expose for a true locked Hub mode.
+The [original hardware tests](docs/G2_R1_HUB_LONG_PRESS.md) found that a
+hold opened Menu in Hub and that Terminal replaced the Hub page. Even now
+documents hold and release in its Hub SDK. Work Bench uses a direct Bluetooth
+connection and still infers holds from page activity. See the
+[G2 firmware control research](docs/G2_FIRMWARE_CONTROL.md) for the stock
+gesture checks, custom firmware options and recovery limits.
 
 ## From hardware POC to work agent
 
@@ -87,7 +85,7 @@ expose for a true locked Hub mode.
 | G2/R1 discovery, connection, protocol, and diagnostics | Implemented |
 | Continuous LC3 stream, audio pulse, gestures, and Hub recovery | Implemented |
 | Android foreground operation and iOS background-central support | Implemented within platform limits |
-| Durable LC3 capture, VAD, and selectable local Whisper/Parakeet STT | Implemented on Android |
+| Durable LC3 capture, VAD, and selectable local Whisper, Parakeet and Cohere STT | Implemented on Android |
 | Optional independent speaker diarization and conversation history | Implemented on Android; enabled by default |
 | Gemma 4 post-STT correction with separate original/corrected files | Implemented on Android; GPU-qualified on the representative RedMagic phone |
 | Local `Hey Memo` iterative voice notes with G2 double-tap finish | Implemented on Android |
@@ -106,8 +104,9 @@ expose for a true locked Hub mode.
   1.5 seconds (about two seconds of acoustic silence including Silero's 500 ms
   qualification). Selected-agent Listen Mode uses its separate one-second
   VAD-inactive endpoint for each STT audio chunk while its manual session stays
-  open. Parakeet 0.6B is the current default; Parakeet 110M
-  and Tiny Whisper remain available.
+  open. [Cohere Transcribe 2 Nano](#install-cohere-transcribe-2-nano) is the
+  default on Android arm64. Other choices include Parakeet 0.6B, Parakeet
+  110M and Tiny Whisper. Work Bench remembers your selection across updates.
 - Lets Android users choose a shared device folder for Files-visible speech
   WAVs plus separate `.raw.txt`, `.corrected.txt`, and optional
   `.conversation.txt` transcripts. The existing **Messages** tab continues to
@@ -127,7 +126,7 @@ expose for a true locked Hub mode.
   cannot delay or route through the ordinary STT, Gemma, glasses, or agent
   WebSocket path.
 - Runs Gemma 4 E4B correction through pinned LiteRT-LM in a dedicated Android
-  process after Parakeet commits the raw transcript. A complete,
+  process after the speech recognizer saves the raw transcript. A complete,
   case-insensitive leading `hey` gates the correction queue, so ambient speech
   and mid-sentence mentions are durably saved without invoking the LLM.
   Continuous speech uses a
@@ -358,11 +357,11 @@ git lfs pull --include='models/stt/**,models/diarization/**,models/llm/**'
 ```
 
 The unified installer builds the arm64 APK, installs it only on the explicitly
-selected phone, copies both Parakeet variants, the speaker models, and Gemma
-into app-private storage, verifies every model, and launches Work Bench. It uses Android
-`run-as`; phone root is neither used nor required. Tiny Whisper and VAD are APK
-assets, while Parakeet, diarization, and Gemma weights are versioned in Git
-LFS and copied as part of the same installation workflow.
+selected phone, and launches Work Bench after staging the models. It fetches
+the pinned Nano archive on the first install and reuses the verified files
+from the host cache. It also copies both Parakeet variants, the speaker models
+and Gemma from Git LFS. The installer uses Android `run-as` to write private
+files without root. Tiny Whisper and VAD ship in the APK.
 
 ### Compare the MOSS audio system on Android
 
@@ -613,11 +612,11 @@ Gemma 4 is licensed under
 [Apache License 2.0](https://ai.google.dev/gemma/apache_2); the repository
 includes the license beside the LFS model manifest.
 
-Gemma corrects Parakeet text; it does not transcribe audio. The stages and
+Gemma corrects the selected recognizer’s saved text. The stages and
 providers are reported independently:
 
 ```text
-G2 → durable audio → VAD → WAV → Parakeet → .raw.txt
+G2 → durable audio → VAD → WAV → selected STT model → .raw.txt
    → durable correction queue → Gemma 4 → .corrected.txt
 ```
 
@@ -692,6 +691,31 @@ marker, and samples combined app memory, both process rows, swap, and battery
 temperature throughout the run. Evidence may contain device or transcript
 data and must never be moved into the repository.
 
+### Install Cohere Transcribe 2 Nano
+
+The [standard installer](tool/install_android_workbench.sh) includes Nano.
+To add it separately to an existing Android arm64 installation, run
+
+```sh
+./tool/stage_android_stt_model.sh --device <android-serial> cohere-transcribe-2-nano
+```
+
+The helper verifies the pinned INT8 download and all three files. Allow about
+2 GiB of free phone storage for the first import. Restart Work Bench. On Android
+arm64, Nano starts by default unless you saved another model. To change that
+choice, open **Tools → Audio processing → Current system → Speech model**.
+Choose **Cohere Transcribe 2 Nano** and wait for the active line to show
+Nano and `STT cpu`.
+
+If Nano has yet to be staged, Work Bench uses an installed Parakeet 0.6B,
+then Parakeet 110M, then bundled Tiny Whisper in order of availability.
+This temporary choice leaves your preference intact. Other architectures
+retain the Parakeet 0.6B default.
+
+Nano runs English transcription locally with two CPU threads. This setting
+leaves Silero VAD and the separate conversation recognizer unchanged.
+See the [phone measurements and test limits](docs/COHERE_NANO_TEST.md).
+
 ### Copy a Parakeet model to Android
 
 Install Git LFS and materialize the model files after cloning:
@@ -734,7 +758,7 @@ The rule is limited to USB vendor/product `19d2:1352` and the existing
 `plugdev` group. Reconnect the phone if the current USB node does not update.
 Do not broaden it to all Android or USB devices.
 
-With one authorized Android device connected, copy the default larger model:
+With one authorized Android device connected, copy Parakeet 0.6B.
 
 ```sh
 ./tool/stage_android_stt_model.sh parakeet-0.6b
@@ -780,8 +804,8 @@ adb -s <android-serial> shell monkey \
 The Home status reports the selected model and qualified provider. To its
 right, a horizontally scrollable agent socket strip shows one dot and address
 per endpoint; each dot is green only while that socket is independently ready.
-Work Bench reports STT and VAD separately under **Tools → Transcription**.
-On Android API 29 or newer, each worker first tries the vendored arm64 NNAPI
+Work Bench reports STT and VAD separately under **Tools → Audio processing**.
+Nano uses CPU. On Android API 29 or newer, other models can try the arm64 NNAPI
 runtime with NNAPI's reference-CPU device disabled. A silent warm-up profile
 must show at least one node owned by `NnapiExecutionProvider`; otherwise that
 model uses the explicit `cpu` provider. Session creation by itself is never

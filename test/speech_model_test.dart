@@ -1,17 +1,42 @@
+import 'dart:ffi' show Abi;
+
 import 'package:even_g2_r1_poc/src/audio/speech_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('defaults to the larger Parakeet 0.6B model', () {
-    expect(defaultSpeechModelId, parakeet06bModel.id);
-    expect(defaultSpeechModel(), same(parakeet06bModel));
-    expect(availableSpeechModels.first, same(parakeet06bModel));
+  test('lists Nano first and defaults to it on Android arm64', () {
+    expect(defaultSpeechModelId, cohereTranscribe2NanoModel.id);
+    expect(
+      defaultSpeechModel(abi: Abi.androidArm64),
+      same(cohereTranscribe2NanoModel),
+    );
+    expect(availableSpeechModels.first, same(cohereTranscribe2NanoModel));
+  });
+
+  test('keeps the previous default on runtimes without the Nano patch', () {
+    expect(defaultSpeechModel(abi: Abi.androidX64), same(parakeet06bModel));
+    expect(defaultSpeechModel(abi: Abi.linuxX64), same(parakeet06bModel));
   });
 
   test('resolves every selectable speech model', () {
     expect(speechModelForId('parakeet-0.6b'), same(parakeet06bModel));
     expect(speechModelForId('parakeet-110m'), same(parakeet110mModel));
     expect(speechModelForId('tiny-whisper'), same(tinyWhisperModel));
+    expect(
+      speechModelForId('cohere-transcribe-2-nano'),
+      same(cohereTranscribe2NanoModel),
+    );
+  });
+
+  test('Nano uses the pinned Android arm64 decoder and explicit CPU', () {
+    const nano = cohereTranscribe2NanoModel;
+    expect(availableSpeechModels, contains(nano));
+    expect(nano.supportsAbi(Abi.androidArm64), isTrue);
+    expect(nano.supportsAbi(Abi.androidX64), isFalse);
+    expect(nano.supportsAbi(Abi.linuxX64), isFalse);
+    const candidates = ['nnapi', 'cpu'];
+    expect(nano.providersFor(candidates), ['cpu']);
+    expect(parakeet06bModel.providersFor(candidates), candidates);
   });
 
   test('rejects an unknown persisted model id', () {

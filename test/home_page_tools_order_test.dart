@@ -1,3 +1,5 @@
+import 'package:even_g2_r1_poc/src/audio/speech_model.dart';
+import 'package:even_g2_r1_poc/src/startup/startup_state.dart';
 import 'package:even_g2_r1_poc/src/ui/home_page.dart';
 import 'package:even_g2_r1_poc/src/ui/workbench_theme.dart';
 import 'package:even_g2_r1_poc/src/wearable_controller.dart';
@@ -52,6 +54,65 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
+
+  testWidgets('a failed model switch restores the current selection', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    ReactiveBlePlatform.instance = _FakeReactiveBlePlatform();
+    final controller = _RejectingController();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildWorkBenchTheme(),
+        home: HomePage(controller: controller),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.byTooltip('Tools'));
+    await tester.pump();
+    final picker = find.byWidgetPredicate(
+      (widget) =>
+          widget is DropdownButtonFormField<String> &&
+          widget.initialValue == parakeet06bModel.id,
+    );
+    await tester.scrollUntilVisible(
+      picker,
+      180,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(cohereTranscribe2NanoModel.displayName).last);
+    await tester.pumpAndSettle();
+    expect(controller.requested, cohereTranscribe2NanoModel.id);
+    expect(
+      tester.state<FormFieldState<String>>(picker).value,
+      parakeet06bModel.id,
+    );
+    expect(find.textContaining('Model unavailable'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+}
+
+final class _RejectingController extends WearableController {
+  String? requested;
+
+  @override
+  StartupSnapshot get startup =>
+      const StartupSnapshot(phase: StartupPhase.ready, message: 'Ready');
+
+  @override
+  List<SpeechModelDefinition> get speechModels => availableSpeechModels;
+
+  @override
+  Future<void> selectSpeechModel(String modelId) async {
+    requested = modelId;
+    throw StateError('Model unavailable');
+  }
 }
 
 final class _FakeReactiveBlePlatform extends ReactiveBlePlatform {

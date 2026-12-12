@@ -36,6 +36,7 @@ final class _HomePageState extends State<HomePage> {
     text: 'AA 21',
   );
   G2Side _rawSide = G2Side.right;
+  final _speechModelField = GlobalKey<FormFieldState<String>>();
   bool _busy = false;
   bool _deviceBusy = false;
   bool _showTools = false;
@@ -621,6 +622,7 @@ final class _HomePageState extends State<HomePage> {
 
   Widget _buildTranscriptionSettingsCard() {
     final theme = Theme.of(context);
+    final defaultModel = defaultSpeechModel();
     final selectionEnabled =
         !_busy &&
         !controller.isSwitchingSpeechModel &&
@@ -651,12 +653,12 @@ final class _HomePageState extends State<HomePage> {
             if (!controller.usesMoss) ...[
               const SizedBox(height: 4),
               Text(
-                'Choose the local speech model. Parakeet 0.6B is the default.',
+                'Choose the local speech model. ${defaultModel.displayName} is the default.',
                 style: theme.textTheme.bodySmall,
               ),
               const SizedBox(height: 12),
               DropdownButtonFormField<String>(
-                key: ValueKey<String>(controller.selectedSpeechModelId),
+                key: _speechModelField,
                 initialValue: controller.selectedSpeechModelId,
                 isExpanded: true,
                 decoration: const InputDecoration(labelText: 'Speech model'),
@@ -665,7 +667,7 @@ final class _HomePageState extends State<HomePage> {
                     DropdownMenuItem<String>(
                       value: model.id,
                       child: Text(
-                        model.id == defaultSpeechModelId
+                        model.id == defaultModel.id
                             ? '${model.displayName} · default'
                             : model.displayName,
                         maxLines: 1,
@@ -680,6 +682,10 @@ final class _HomePageState extends State<HomePage> {
                           await _run(
                             () => controller.selectSpeechModel(modelId),
                           );
+                          if (mounted &&
+                              controller.selectedSpeechModelId != modelId) {
+                            _speechModelField.currentState?.reset();
+                          }
                         }
                       }
                     : null,
@@ -1260,10 +1266,10 @@ final class _HomePageState extends State<HomePage> {
               child: DropdownButtonFormField<String>(
                 initialValue: 'local',
                 decoration: const InputDecoration(labelText: 'Speech model'),
-                items: const <DropdownMenuItem<String>>[
+                items: <DropdownMenuItem<String>>[
                   DropdownMenuItem<String>(
                     value: 'local',
-                    child: Text('Parakeet 0.6B'),
+                    child: Text(defaultSpeechModel().displayName),
                   ),
                 ],
                 onChanged: (_) {},

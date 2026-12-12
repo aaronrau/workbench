@@ -100,6 +100,8 @@ adb_target install -r "$APK" >/dev/null
 adb_target shell am force-stop "$PACKAGE"
 
 ADB=$ADB_BIN "$SCRIPT_DIR/stage_android_stt_model.sh" \
+  --device "$DEVICE_SERIAL" cohere-transcribe-2-nano
+ADB=$ADB_BIN "$SCRIPT_DIR/stage_android_stt_model.sh" \
   --device "$DEVICE_SERIAL" parakeet-0.6b
 ADB=$ADB_BIN "$SCRIPT_DIR/stage_android_stt_model.sh" \
   --device "$DEVICE_SERIAL" parakeet-110m
@@ -109,5 +111,5 @@ ADB=$ADB_BIN "$SCRIPT_DIR/stage_android_gemma_model.sh" \
   --device "$DEVICE_SERIAL"
 
 adb_target shell am start -W -n "$PACKAGE/.MainActivity" >/dev/null
-echo "Work Bench installed with Parakeet, diarization, and Gemma models."
+echo "Work Bench installed with Cohere Nano, Parakeet, diarization, and Gemma models."
 echo "All model files are app-owned; Android root was not used."

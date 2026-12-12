@@ -298,10 +298,13 @@ The script downloads the official Silero VAD and `tiny.en` Whisper release,
 verifies every runtime file, and installs it under `assets/models/`. Tiny
 Whisper remains the portable bundled fallback.
 
-Parakeet 0.6B is the default selection. Parakeet 110M and Tiny Whisper can be
-selected from **Tools → Transcription**, and the selection persists across app
-restarts. The Parakeet files stay out of the APK and must be staged into
-app-private storage:
+[Cohere Transcribe 2 Nano](../README.md#install-cohere-transcribe-2-nano)
+is the Android arm64 default. Other architectures retain Parakeet 0.6B.
+The standard installer stages Nano alongside both Parakeet models.
+**Tools → Audio processing → Speech model** saves an explicit selection
+across restarts and updates. When Nano files are missing, startup checks for
+Parakeet 0.6B, Parakeet 110M and bundled Tiny Whisper in that order without
+saving the fallback. Use these commands to stage the Parakeet models separately.
 
 ```sh
 ./tool/stage_android_stt_model.sh parakeet-110m
@@ -309,16 +312,22 @@ app-private storage:
 flutter run
 ```
 
+Nano uses the v2 English verbatim prompt, punctuation and two CPU threads.
+The debug installer copies the files directly into private storage. For
+release builds, the staging helper transfers the graphs and tokens into the
+app-specific external files directory. At startup or selection, the app
+copies each file to a
+private temporary path, verifies the compiled SHA-256, renames the verified
+copy and removes the imported source. The recognizer only opens private files.
+
 Changing the setting verifies the requested files before stopping the current
 worker, then reloads only transcription. Raw capture, BLE, ring input, and VAD
 continue, and any interrupted WAV remains in the durable ledger for the new
 worker. A load failure restores the prior model and does not change the saved
 preference.
 
-Parakeet 110M is the lower-memory option; the 0.6B model requires substantially
-more memory. The 0.6B model remains the default by product choice. All STT
-variants remain behind the same
-transcription-worker boundary and cannot own the journal, BLE callbacks, or VAD
+Parakeet 110M is the lower-memory option. All STT variants use the same
+transcription worker and cannot own the journal, BLE callbacks or VAD
 recovery buffer.
 
 ## Optional conversation worker
