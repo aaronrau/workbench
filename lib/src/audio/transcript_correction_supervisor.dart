@@ -26,9 +26,17 @@ final RegExp _wakeWordTokenPattern = RegExp(
 );
 
 final RegExp _japaneseKanaPattern = RegExp(r'[\u3040-\u309F\u30A0-\u30FF]');
+final RegExp _koreanHangulPattern = RegExp(
+  r'[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]',
+);
 final RegExp _cjkHanPattern = RegExp(r'[\u3400-\u4DBF\u4E00-\u9FFF]');
 
-const Set<String> _translatableSourceLanguages = <String>{'zh', 'ja', 'yue'};
+const Set<String> _translatableSourceLanguages = <String>{
+  'zh',
+  'ja',
+  'yue',
+  'ko',
+};
 
 String? normalizeDetectedLanguage(String? raw) {
   if (raw == null) {
@@ -40,7 +48,11 @@ String? normalizeDetectedLanguage(String? raw) {
       .replaceAll('|>', '')
       .trim()
       .toLowerCase();
-  if (cleaned.isEmpty || cleaned == 'nospeech' || cleaned == 'auto') {
+  if (cleaned.isEmpty ||
+      cleaned == 'nospeech' ||
+      cleaned == 'auto' ||
+      cleaned == 'unknown' ||
+      cleaned == 'und') {
     return null;
   }
   return cleaned;
@@ -49,6 +61,9 @@ String? normalizeDetectedLanguage(String? raw) {
 String? detectCjkScriptLanguage(String transcript) {
   if (_japaneseKanaPattern.hasMatch(transcript)) {
     return 'ja';
+  }
+  if (_koreanHangulPattern.hasMatch(transcript)) {
+    return 'ko';
   }
   if (_cjkHanPattern.hasMatch(transcript)) {
     return 'zh';
@@ -61,7 +76,9 @@ String? resolveTranslationSourceLanguage(
   String? detectedLanguage,
 }) {
   final normalized = normalizeDetectedLanguage(detectedLanguage);
-  if (normalized != null && _translatableSourceLanguages.contains(normalized)) {
+  if (normalized != null &&
+      (_translatableSourceLanguages.contains(normalized) ||
+          normalized != 'en')) {
     return normalized;
   }
   return detectCjkScriptLanguage(transcript);
@@ -1372,7 +1389,9 @@ final class TranscriptCorrectionSupervisor {
       'ja' => 'spoken Japanese',
       'yue' => 'spoken Cantonese',
       'zh' => 'spoken Chinese',
-      _ => 'spoken Chinese or Japanese',
+      'ko' => 'spoken Korean',
+      final other? when other != 'en' => 'spoken $other',
+      _ => 'non-English',
     };
     return 'Translate the $sourceLabel ASR transcript into natural, concise '
         'English. Fix minor speech-recognition homophone slips when the '
@@ -1471,7 +1490,8 @@ final class TranscriptCorrectionSupervisor {
         ? ' The exact leading local memo invocation is "Hey Memo". Correct a '
               'plausible leading acoustic variant such as "hey me mo" or '
               '"hey mimo" to exactly "Hey Memo" when the remaining words are '
-              'dictated memo content or a clear request to take a memo. Never '
+              'dictated memo content or a clear request to start or stop '
+              'taking a note. Never '
               'expand a standalone "Hey" into "Hey Memo"; the source must '
               'contain both "Hey" and a memo-like second word. Never '
               'rewrite an ordinary use of the word memo, such as "I wrote a '

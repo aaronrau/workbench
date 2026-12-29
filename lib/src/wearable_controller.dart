@@ -454,7 +454,11 @@ base class WearableController extends ChangeNotifier
       onStatus: (message, {bool isError = false}) =>
           addLog('Conversation', message, isError: isError),
     );
-    _voiceMemo = VoiceMemoService(log: addLog, onChanged: _memoChanged);
+    _voiceMemo = VoiceMemoService(
+      log: addLog,
+      onChanged: _memoChanged,
+      onNoteSaved: _scheduleVoiceMemoExport,
+    );
     _audioPipeline = AudioPipelineCoordinator(
       log: addLog,
       onChanged: _safeNotify,
@@ -470,6 +474,8 @@ base class WearableController extends ChangeNotifier
       ],
       hasConnectedAgentProvider: () => _voiceWebSocket.hasReadyEndpoint,
       targetConnectedProvider: _isCorrectionTargetConnected,
+      isContinuousMemoActiveProvider: () => !usesMoss && _voiceMemo.isActive,
+      onEmptyTranscript: _voiceMemo.discardSegment,
       explicitCorrectionEligibilityProvider: (segmentId) =>
           _selectedAgentSpeechRoutes.containsKey(segmentId),
       transcriptCollectionEligibilityProvider: (segmentId) =>
@@ -665,6 +671,7 @@ base class WearableController extends ChangeNotifier
   Timer? _audioNotifyTimer;
   Timer? _backgroundNotifyTimer;
   Future<void> _memoDisplayTail = Future<void>.value();
+  Future<void> _memoExportTail = Future<void>.value();
   Future<void> _webSocketExportTail = Future<void>.value();
   final CoalescedDisplayQueue _historyDisplayQueue = CoalescedDisplayQueue();
   final G2AgentHistoryState _agentHistory = G2AgentHistoryState();
@@ -1005,6 +1012,7 @@ base class WearableController extends ChangeNotifier
     }
     if (_sharedAudioExportStore.hasSharedFolder) {
       unawaited(_syncWebSocketMessages());
+      unawaited(_syncVoiceMemos());
     }
     _selectedSpeechModel = await _speechModelPreferences.load();
     final audioPreferences = await SharedPreferences.getInstance();
@@ -1503,6 +1511,7 @@ base class WearableController extends ChangeNotifier
     await _audioPipeline.syncSharedCorrectionInstructions();
     await _audioPipeline.syncSharedAudioExport();
     await _syncWebSocketMessages();
+    await _syncVoiceMemos();
   }
 
   Future<void> clearSharedAudioFolder() async {
@@ -3374,7 +3383,11 @@ base class WearableController extends ChangeNotifier
     _syncSelectedAgentVadMode();
     if (!usesMoss &&
         selectedRoute == null &&
-        await _voiceMemo.acceptFinalTranscript(segmentId, transcript)) {
+        await _voiceMemo.acceptFinalTranscript(
+          segmentId,
+          transcript,
+          rawTranscript: delivery.rawTranscript,
+        )) {
       addLog(
         'Memo',
         '[WorkBench][Memo] state=transcript_consumed stage=final '
@@ -3855,6 +3868,60 @@ base class WearableController extends ChangeNotifier
         isError: true,
       );
       return false;
+    }
+  }
+
+  void _scheduleVoiceMemoExport(String markdownPath) {
+    if (_disposed || !_sharedAudioExportStore.hasSharedFolder) {
+      return;
+    }
+    _memoExportTail = _memoExportTail.then(
+      (_) => _exportVoiceMemoMarkdown(markdownPath),
+    );
+  }
+
+  Future<void> _exportVoiceMemoMarkdown(String markdownPath) async {
+    if (_disposed || !_sharedAudioExportStore.hasSharedFolder) {
+      return;
+    }
+    try {
+      final exported = await _sharedAudioExportStore
+          .exportFiles(<String>[markdownPath])
+          .timeout(_webSocketExportTimeout);
+      addLog(
+        'Memo',
+        '[WorkBench][Memo] state=markdown_exported shared=${exported > 0}',
+      );
+    } on Object {
+      addLog(
+        'Memo',
+        '[WorkBench][Memo] state=markdown_export_failed fallback=app_private',
+        isError: true,
+      );
+    }
+  }
+
+  Future<void> _syncVoiceMemos() async {
+    if (_disposed || !_sharedAudioExportStore.hasSharedFolder) {
+      return;
+    }
+    try {
+      final paths = await _voiceMemo.savedMarkdownPaths();
+      if (paths.isEmpty) {
+        return;
+      }
+      final exported = await _sharedAudioExportStore.exportFiles(paths);
+      addLog(
+        'Memo',
+        '[WorkBench][Memo] state=markdown_sync files=$exported',
+      );
+    } on Object {
+      addLog(
+        'Memo',
+        '[WorkBench][Memo] state=markdown_sync_failed '
+            'action=choose_folder_again',
+        isError: true,
+      );
     }
   }
 

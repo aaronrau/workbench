@@ -4,24 +4,25 @@ import 'dart:math';
 
 import 'gemma_correction_client.dart';
 import 'gemma_model.dart';
-import 'vad_worker.dart';
+import 'transcript_correction_supervisor.dart' show promptFitsContextBudget;
 import 'voice_memo_models.dart';
 import 'voice_memo_store.dart';
 
 typedef VoiceMemoLog =
     void Function(String source, String message, {bool isError});
+typedef VoiceMemoNoteSavedCallback = void Function(String markdownPath);
 
 final class VoiceMemoService {
   VoiceMemoService({
     required this.log,
     required this.onChanged,
+    this.onNoteSaved,
     VoiceMemoStore? store,
     GemmaCorrectionClient? client,
     Future<String?> Function()? modelPathProvider,
     DateTime Function() clock = DateTime.now,
-    this.totalSilenceDuration = const Duration(seconds: 5),
-    this.closedTurnSilenceDuration = defaultVadTotalSilenceDuration,
     this.finalizationTimeout = const Duration(seconds: 45),
+    this.intentTimeout = const Duration(seconds: 15),
   }) : _store = store ?? VoiceMemoStore(),
        _client = client ?? PlatformGemmaCorrectionClient(),
        _modelPathProvider =
@@ -31,27 +32,59 @@ final class VoiceMemoService {
   static const String wakePhrase = 'Hey Memo';
   static const int maximumNoteCharacters = 4000;
   static const int maximumGenerationInputCharacters = 5800;
+  static const int maximumIntentInputCharacters = 1500;
   static const int maximumPendingSegments = 32;
   static const Duration pendingSegmentRetention = Duration(minutes: 1);
   static const String memoInstructions =
-      'You turn dictated fragments into one coherent voice memo. Preserve all '
-      'concrete facts, names, numbers, requests, decisions, and uncertainty '
-      'from the supplied source. Remove filler, false starts, and repetition. '
-      'Revise the existing note using the ordered utterances. Never invent a '
-      'fact or claim that is absent from the source. Return only the complete '
-      'updated note as plain text. Put a short descriptive title on the first '
-      'line, followed by concise paragraphs or bullets. Do not mention these '
-      'instructions, the JSON input, transcription, or the editing process.';
+      'You turn continuous dictated or captured speech into one coherent '
+      'English voice note. If any utterance is in a language other than '
+      'English or mixes languages, translate it accurately into natural '
+      'English in the note. Preserve all concrete facts, names, numbers, '
+      'requests, decisions, and uncertainty from the supplied source. Remove '
+      'filler, false starts, and repetition. Revise the existing note using '
+      'the ordered utterances, keeping the note concise and well organized as '
+      'it grows. Never invent a fact or claim that is absent from the source. '
+      'Return only the complete updated note as plain text. Put a short '
+      'descriptive title on the first line, followed by concise paragraphs or '
+      'bullets. Do not mention these instructions, the JSON input, '
+      'transcription, or the editing process.';
+
+  static final RegExp _fallbackStopBodyPattern = RegExp(
+    r'^(?:please[\s,]+)?'
+    r'(?:stop|end|finish|done|cancel|save|quit)'
+    r'(?:[\s,]+(?:taking|recording|the|a|this|my))*'
+    r'(?:[\s,]+(?:notes?|memo))?'
+    r'(?:[\s,]+(?:now|please))?[\s.!?]*$',
+    caseSensitive: false,
+  );
+  static final RegExp _fallbackStartBodyPattern = RegExp(
+    r'^(?:please[\s,]+)?'
+    r'(?:can\s+you[\s,]+)?'
+    r'(?:take|start|begin|create|make|open|record)'
+    r'(?:[\s,]+(?:taking|recording))?[\s,]+'
+    r'(?:a[\s,]+|the[\s,]+|new[\s,]+)?(?:notes?|memo)\b[\s,.;:!?-]*(.*)$',
+    caseSensitive: false,
+    dotAll: true,
+  );
+  static final RegExp _echoedStartCommandPattern = RegExp(
+    r'^(?:hey[\s,.;:!?-]+(?:memo|me[\s,.;:!?-]+mo|mimo)[\s,.;:!?-]*)?'
+    r'(?:please[\s,]+)?'
+    r'(?:can\s+you[\s,]+)?'
+    r'(?:take|start|begin|create|make|open|record)'
+    r'(?:[\s,]+(?:taking|recording))?[\s,]+'
+    r'(?:a[\s,]+|the[\s,]+|new[\s,]+)?(?:notes?|memo)[\s,.;:!?-]*$',
+    caseSensitive: false,
+  );
 
   final VoiceMemoLog log;
   final void Function() onChanged;
+  final VoiceMemoNoteSavedCallback? onNoteSaved;
   final VoiceMemoStore _store;
   final GemmaCorrectionClient _client;
   final Future<String?> Function() _modelPathProvider;
   final DateTime Function() _clock;
-  final Duration totalSilenceDuration;
-  final Duration closedTurnSilenceDuration;
   final Duration finalizationTimeout;
+  final Duration intentTimeout;
 
   final Map<String, VoiceMemoRecord> _records = <String, VoiceMemoRecord>{};
   final Map<String, String> _segmentOwners = <String, String>{};
@@ -59,14 +92,14 @@ final class VoiceMemoService {
   final Set<String> _openSegments = <String>{};
   final Set<String> _awaitingRawSegments = <String>{};
   final Set<String> _awaitingFinalSegments = <String>{};
+  final Map<String, String> _pendingControlRawTranscripts = <String, String>{};
   final Map<String, _PendingMemoSegment> _pendingSegments =
       <String, _PendingMemoSegment>{};
 
   String? _activeId;
-  String? _activationSegmentId;
-  Timer? _silenceTimer;
   Timer? _finalizationTimer;
   Future<void> _storageTail = Future<void>.value();
+  Future<void> _acceptFinalTail = Future<void>.value();
   bool _generationActive = false;
   bool _generationRequested = false;
   bool _initialized = false;
@@ -95,7 +128,170 @@ final class VoiceMemoService {
       return active.note.trim();
     }
     final dictated = _fallbackNote(active.sources);
-    return dictated.isEmpty ? 'Start speaking your memo.' : dictated;
+    return dictated.isEmpty
+        ? 'Listening for notes. Say "Hey Memo, stop" to finish.'
+        : dictated;
+  }
+
+  static String buildIntentClassificationInstructions({
+    required bool memoActive,
+  }) =>
+      'You classify voice commands for the local Hey Memo note-taking '
+      'assistant. A note session is currently '
+      '${memoActive ? 'ACTIVE' : 'INACTIVE'}.\n'
+      'The wake phrase "Hey Memo" may appear as an ASR variant such as '
+      '"Hey me mo" or "Hey mimo".\n'
+      'Classify the utterance into exactly one intent:\n'
+      '- "start_note": The speaker asks Hey Memo to start or take a note '
+      '(for example: "Hey Memo take a note", "Hey Memo start taking notes", '
+      '"Hey Memo start a note", "Hey Memo take a note about ..."). '
+      'If the speaker also dictates note content immediately after the '
+      'command phrase, put only that dictated content in "content"; '
+      'otherwise set "content" to "". Never copy command words like '
+      '"Hey Memo" or "take a note" into "content".\n'
+      '- "stop_note": The speaker asks to stop, end, or finish taking the '
+      'note (for example: "Hey Memo stop", "Hey Memo stop taking note", '
+      '"Hey Memo stop taking notes", "Hey Memo end taking note", '
+      '"Hey Memo finish the note", "Hey Memo done", "end taking note", '
+      '"stop taking note"). Set "content" to "".\n'
+      '- "none": Anything else, including casual remarks, questions, '
+      'greetings, bare "Hey Memo" with no command, or ordinary speech not '
+      'asking to start or stop note taking. Set "content" to "".\n'
+      'Return ONLY a single JSON object with keys "intent" and "content", '
+      'for example {"intent":"start_note","content":""} or '
+      '{"intent":"stop_note","content":""} or '
+      '{"intent":"none","content":""}. '
+      'Do not add markdown, code fences, or explanations.';
+
+  static MemoIntentClassification parseIntentClassification(
+    String candidate, {
+    required String utterance,
+  }) {
+    var cleaned = candidate.trim();
+    cleaned = cleaned
+        .replaceFirst(RegExp(r'^```(?:json)?\s*', caseSensitive: false), '')
+        .replaceFirst(RegExp(r'\s*```$'), '')
+        .trim();
+    if (cleaned.isEmpty) {
+      throw const FormatException('The memo intent classification is empty.');
+    }
+
+    final startBrace = cleaned.indexOf('{');
+    final endBrace = cleaned.lastIndexOf('}');
+    if (startBrace >= 0 && endBrace > startBrace) {
+      final jsonSlice = cleaned.substring(startBrace, endBrace + 1);
+      final decoded = jsonDecode(jsonSlice);
+      if (decoded is Map<Object?, Object?>) {
+        final intent = _parseIntentLabel('${decoded['intent'] ?? ''}');
+        if (intent == null) {
+          throw const FormatException('The memo intent label is unrecognized.');
+        }
+        if (intent != MemoIntent.startNote) {
+          return MemoIntentClassification(intent: intent);
+        }
+        final rawContent = decoded['content'];
+        final content = rawContent is String
+            ? _sanitizeStartContent(rawContent, utterance: utterance)
+            : '';
+        return MemoIntentClassification(intent: intent, content: content);
+      }
+    }
+
+    final labelOnly = cleaned
+        .replaceAll(RegExp(r'^[\s"`*]+|[\s"`*.,!?;:]+$'), '')
+        .trim();
+    final intent = _parseIntentLabel(labelOnly);
+    if (intent == null) {
+      throw const FormatException('The memo intent response is invalid.');
+    }
+    if (intent != MemoIntent.startNote) {
+      return MemoIntentClassification(intent: intent);
+    }
+    final fallbackContent = _extractFallbackStartContent(utterance);
+    return MemoIntentClassification(intent: intent, content: fallbackContent);
+  }
+
+  /// Deterministic local fallback used only when Gemma is unavailable, times
+  /// out, or returns unparseable output so start/stop note control stays safe.
+  static MemoIntentClassification classifyIntentFallback(
+    String utterance, {
+    required bool memoActive,
+  }) {
+    final trimmed = utterance.trim();
+    if (trimmed.isEmpty) {
+      return const MemoIntentClassification(intent: MemoIntent.none);
+    }
+    if (memoActive && MemoInvocation.isStandaloneStopCandidate(trimmed)) {
+      return const MemoIntentClassification(intent: MemoIntent.stopNote);
+    }
+    final invocation = MemoInvocation.parseAcousticVariant(trimmed);
+    if (invocation == null) {
+      return const MemoIntentClassification(intent: MemoIntent.none);
+    }
+    final body = invocation.body.trim();
+    if (body.isEmpty) {
+      return const MemoIntentClassification(intent: MemoIntent.none);
+    }
+    if (_fallbackStopBodyPattern.hasMatch(body)) {
+      return const MemoIntentClassification(intent: MemoIntent.stopNote);
+    }
+    final startMatch = _fallbackStartBodyPattern.firstMatch(body);
+    if (startMatch != null) {
+      final content = _sanitizeStartContent(
+        startMatch.group(1) ?? '',
+        utterance: trimmed,
+      );
+      return MemoIntentClassification(
+        intent: MemoIntent.startNote,
+        content: content,
+      );
+    }
+    return const MemoIntentClassification(intent: MemoIntent.none);
+  }
+
+  static MemoIntent? _parseIntentLabel(String raw) {
+    final normalized = raw
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[\s-]+'), '_');
+    return switch (normalized) {
+      'start_note' || 'startnote' || 'start' => MemoIntent.startNote,
+      'stop_note' || 'stopnote' || 'stop' || 'end_note' => MemoIntent.stopNote,
+      'none' || 'other' => MemoIntent.none,
+      _ => null,
+    };
+  }
+
+  static String _sanitizeStartContent(
+    String candidate, {
+    required String utterance,
+  }) {
+    final cleaned = candidate
+        .replaceAll(
+          RegExp(r'[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]'),
+          '',
+        )
+        .trim();
+    if (cleaned.isEmpty || _echoedStartCommandPattern.hasMatch(cleaned)) {
+      return '';
+    }
+    if (cleaned.length > utterance.length + 32) {
+      return _extractFallbackStartContent(utterance);
+    }
+    return cleaned;
+  }
+
+  static String _extractFallbackStartContent(String utterance) {
+    final invocation = MemoInvocation.parseAcousticVariant(utterance);
+    if (invocation == null) {
+      return '';
+    }
+    final startMatch = _fallbackStartBodyPattern.firstMatch(invocation.body);
+    if (startMatch == null) {
+      return '';
+    }
+    final extracted = (startMatch.group(1) ?? '').trim();
+    return _echoedStartCommandPattern.hasMatch(extracted) ? '' : extracted;
   }
 
   Future<void> initialize() async {
@@ -121,8 +317,16 @@ final class VoiceMemoService {
     onChanged();
   }
 
-  /// Claims an atomic raw transcript for a live memo or starts one when the
-  /// exact local invocation is present.
+  Future<List<String>> savedMarkdownPaths() async {
+    if (!_initialized || _disposed) {
+      return const <String>[];
+    }
+    await _storageTail;
+    return _store.savedMarkdownPaths(records: _records.values);
+  }
+
+  /// Records a raw transcript for a live memo or buffers it while waiting for
+  /// intent classification when no memo is active.
   bool acceptRawTranscript(String segmentId, String transcript) {
     if (_disposed || segmentId.isEmpty || transcript.trim().isEmpty) {
       return false;
@@ -133,18 +337,7 @@ final class VoiceMemoService {
     final active = activeMemo;
     if (active == null) {
       _rememberPendingRaw(segmentId, transcript);
-      final invocation = MemoInvocation.parse(transcript);
-      if (invocation == null) {
-        return false;
-      }
-      _startMemo(
-        segmentId: segmentId,
-        rawTranscript: transcript,
-        memoText: invocation.body,
-        finalTranscript: null,
-      );
-      _claimPendingSegments(segmentId);
-      return true;
+      return false;
     }
     final owner = _segmentOwners[segmentId];
     if (active.status == VoiceMemoStatus.finalizing &&
@@ -153,74 +346,241 @@ final class VoiceMemoService {
       return false;
     }
     _segmentOwners[segmentId] = active.id;
+    _openSegments.remove(segmentId);
     _awaitingRawSegments.remove(segmentId);
     _awaitingFinalSegments.add(segmentId);
-    final memoText = segmentId == _activationSegmentId
-        ? MemoInvocation.parse(transcript)?.body ?? ''
-        : transcript.trim();
+    if (_isActiveControlCandidate(transcript)) {
+      _pendingControlRawTranscripts[segmentId] = transcript.trim();
+      return true;
+    }
     _upsertSource(
       segmentId: segmentId,
       rawTranscript: transcript,
-      memoText: memoText,
+      memoText: transcript.trim(),
     );
     return true;
   }
 
-  /// Consumes the corrected transcript for a claimed memo segment. A corrected
-  /// "Hey Memo" can also activate the local agent when raw ASR contains a
-  /// supported memo-like acoustic variant.
+  /// Classifies "Hey Memo" intents (and standalone stop-note commands while
+  /// active) and consumes transcribed or translated utterances for the active
+  /// continuous note.
   Future<bool> acceptFinalTranscript(
     String segmentId,
-    String transcript,
-  ) async {
+    String transcript, {
+    String? rawTranscript,
+  }) {
+    final completer = Completer<bool>();
+    final next = _acceptFinalTail.then((_) async {
+      try {
+        final consumed = await _acceptFinalTranscriptSerialized(
+          segmentId,
+          transcript,
+          rawTranscript: rawTranscript,
+        );
+        completer.complete(consumed);
+      } on Object catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      }
+    });
+    _acceptFinalTail = next.then<void>((_) {}, onError: (_) {});
+    return completer.future;
+  }
+
+  Future<bool> _acceptFinalTranscriptSerialized(
+    String segmentId,
+    String transcript, {
+    String? rawTranscript,
+  }) async {
     if (_disposed || segmentId.isEmpty || transcript.trim().isEmpty) {
+      if (segmentId.isNotEmpty) {
+        discardSegment(segmentId);
+      }
       return false;
     }
     if (_completedMemoSegments.contains(segmentId)) {
       return true;
     }
-    var active = activeMemo;
+    final active = activeMemo;
     if (active == null) {
-      final pending = _pendingSegments[segmentId];
-      final invocation = MemoInvocation.parse(transcript);
-      final rawTranscript = pending?.rawTranscript ?? transcript;
-      if (invocation == null ||
-          !MemoInvocation.hasWakeEvidence(rawTranscript)) {
-        _pendingSegments.remove(segmentId);
-        return false;
-      }
-      _startMemo(
+      return _handleInactiveFinalTranscript(
         segmentId: segmentId,
+        transcript: transcript,
         rawTranscript: rawTranscript,
-        memoText: invocation.body,
-        finalTranscript: transcript,
       );
-      _claimPendingSegments(segmentId);
-      return true;
     }
+    return _handleActiveFinalTranscript(
+      active: active,
+      segmentId: segmentId,
+      transcript: transcript,
+      rawTranscript: rawTranscript,
+    );
+  }
+
+  Future<bool> _handleInactiveFinalTranscript({
+    required String segmentId,
+    required String transcript,
+    String? rawTranscript,
+  }) async {
+    final pending = _pendingSegments[segmentId];
+    final effectiveRaw = (rawTranscript ?? pending?.rawTranscript ?? transcript)
+        .trim();
+    final hasWake =
+        MemoInvocation.hasWakeEvidence(effectiveRaw) &&
+        MemoInvocation.hasWakeEvidence(transcript);
+    if (!hasWake) {
+      _rememberPendingFinal(segmentId, effectiveRaw, transcript);
+      return false;
+    }
+    final classification = await _classifyIntent(
+      utterance: transcript.trim(),
+      memoActive: false,
+    );
+    if (_disposed) {
+      return false;
+    }
+    final currentActive = activeMemo;
+    if (currentActive != null) {
+      return _applyActiveClassification(
+        active: currentActive,
+        segmentId: segmentId,
+        effectiveRaw: effectiveRaw,
+        transcript: transcript.trim(),
+        classification: classification,
+      );
+    }
+    if (classification.intent != MemoIntent.startNote) {
+      _pendingSegments.remove(segmentId);
+      log(
+        'Memo',
+        '[WorkBench][Memo] state=intent_ignored '
+            'intent=${classification.intent.wireName} active=false',
+      );
+      return false;
+    }
+    _startMemo(
+      segmentId: segmentId,
+      rawTranscript: effectiveRaw,
+      initialContent: classification.content,
+      finalTranscript: transcript.trim(),
+    );
+    await _claimPendingSegments(segmentId);
+    return true;
+  }
+
+  Future<bool> _handleActiveFinalTranscript({
+    required VoiceMemoRecord active,
+    required String segmentId,
+    required String transcript,
+    String? rawTranscript,
+  }) async {
     if (_segmentOwners[segmentId] != active.id) {
       if (active.status == VoiceMemoStatus.finalizing) {
         return false;
       }
       _segmentOwners[segmentId] = active.id;
     }
+    _openSegments.remove(segmentId);
     _awaitingRawSegments.remove(segmentId);
     _awaitingFinalSegments.remove(segmentId);
+    final pendingControlRaw = _pendingControlRawTranscripts.remove(segmentId);
     final existing = _sourceFor(active, segmentId);
-    final correctedInvocation = segmentId == _activationSegmentId
-        ? MemoInvocation.parse(transcript)
-        : null;
-    final memoText = segmentId == _activationSegmentId
-        ? correctedInvocation?.body ?? existing?.memoText ?? ''
-        : transcript.trim();
+    final effectiveRaw =
+        (rawTranscript ??
+                pendingControlRaw ??
+                existing?.rawTranscript ??
+                transcript)
+            .trim();
+    final trimmedTranscript = transcript.trim();
+    final isWakeControl =
+        MemoInvocation.hasWakeEvidence(effectiveRaw) &&
+        MemoInvocation.hasWakeEvidence(trimmedTranscript);
+    final isStandaloneStop =
+        MemoInvocation.isStandaloneStopCandidate(trimmedTranscript) ||
+        MemoInvocation.isStandaloneStopCandidate(effectiveRaw);
+
+    if (isWakeControl || isStandaloneStop) {
+      if (active.status == VoiceMemoStatus.finalizing) {
+        _markCompletedSegment(segmentId);
+        _finishIfSettled();
+        return true;
+      }
+      final classification = await _classifyIntent(
+        utterance: trimmedTranscript,
+        memoActive: true,
+      );
+      if (_disposed) {
+        return true;
+      }
+      final latest = activeMemo;
+      if (latest == null || latest.id != active.id) {
+        return true;
+      }
+      return _applyActiveClassification(
+        active: latest,
+        segmentId: segmentId,
+        effectiveRaw: effectiveRaw,
+        transcript: trimmedTranscript,
+        classification: classification,
+      );
+    }
+
     _upsertSource(
       segmentId: segmentId,
-      rawTranscript: existing?.rawTranscript ?? transcript,
-      memoText: memoText,
-      finalTranscript: transcript,
+      rawTranscript: effectiveRaw,
+      memoText: trimmedTranscript,
+      finalTranscript: trimmedTranscript,
     );
     _finishIfSettled();
     return true;
+  }
+
+  bool _applyActiveClassification({
+    required VoiceMemoRecord active,
+    required String segmentId,
+    required String effectiveRaw,
+    required String transcript,
+    required MemoIntentClassification classification,
+  }) {
+    switch (classification.intent) {
+      case MemoIntent.stopNote:
+        _markCompletedSegment(segmentId);
+        log('Memo', '[WorkBench][Memo] state=stop_requested source=voice_intent');
+        requestFinalize(reason: 'voice_stop');
+        return true;
+      case MemoIntent.startNote:
+        log(
+          'Memo',
+          '[WorkBench][Memo] state=start_ignored reason=already_active '
+              'has_content=${classification.content.isNotEmpty}',
+        );
+        if (classification.content.isNotEmpty) {
+          _upsertSource(
+            segmentId: segmentId,
+            rawTranscript: effectiveRaw,
+            memoText: classification.content,
+            finalTranscript: transcript,
+          );
+        } else {
+          _markCompletedSegment(segmentId);
+        }
+        _finishIfSettled();
+        return true;
+      case MemoIntent.none:
+        final stripped =
+            MemoInvocation.parseAcousticVariant(transcript)?.body ?? transcript;
+        if (stripped.isNotEmpty) {
+          _upsertSource(
+            segmentId: segmentId,
+            rawTranscript: effectiveRaw,
+            memoText: stripped,
+            finalTranscript: transcript,
+          );
+        } else {
+          _markCompletedSegment(segmentId);
+        }
+        _finishIfSettled();
+        return true;
+    }
   }
 
   void speechStarted(String segmentId) {
@@ -235,7 +595,6 @@ final class VoiceMemoService {
     if (active.status == VoiceMemoStatus.finalizing) {
       return;
     }
-    _cancelSilenceTimer();
     _segmentOwners[segmentId] = active.id;
     _openSegments.add(segmentId);
     _awaitingRawSegments.add(segmentId);
@@ -264,15 +623,27 @@ final class VoiceMemoService {
     _openSegments.remove(segmentId);
     if (active.status == VoiceMemoStatus.finalizing) {
       _finishIfSettled();
+    }
+  }
+
+  /// Releases tracking for a speech segment whose STT result was empty or
+  /// overlap-only so memo finalization never waits on it.
+  void discardSegment(String segmentId) {
+    if (_disposed || segmentId.isEmpty) {
       return;
     }
-    final remaining = totalSilenceDuration - closedTurnSilenceDuration;
-    _armSilenceTimer(remaining.isNegative ? Duration.zero : remaining);
-    log(
-      'Memo',
-      '[WorkBench][Memo] state=silence_waiting '
-          'remaining_ms=${max(0, remaining.inMilliseconds)}',
-    );
+    _openSegments.remove(segmentId);
+    _awaitingRawSegments.remove(segmentId);
+    _awaitingFinalSegments.remove(segmentId);
+    _pendingControlRawTranscripts.remove(segmentId);
+    _pendingSegments.remove(segmentId);
+    final active = activeMemo;
+    if (active != null && _segmentOwners[segmentId] == active.id) {
+      _segmentOwners.remove(segmentId);
+      if (active.status == VoiceMemoStatus.finalizing) {
+        _finishIfSettled();
+      }
+    }
   }
 
   void requestFinalize({required String reason}) {
@@ -280,7 +651,6 @@ final class VoiceMemoService {
     if (_disposed || active == null) {
       return;
     }
-    _cancelSilenceTimer();
     _setActive(
       active.copyWith(status: VoiceMemoStatus.finalizing, updatedAt: _now()),
     );
@@ -295,7 +665,8 @@ final class VoiceMemoService {
           'pending_raw=${_awaitingRawSegments.length} '
           'pending_final=${_awaitingFinalSegments.length}',
     );
-    if (_inputRevision > _generatedInputRevision) {
+    if (_inputRevision > _generatedInputRevision &&
+        active.sources.any((source) => source.memoText.trim().isNotEmpty)) {
       _requestGeneration();
     }
     _finishIfSettled();
@@ -307,47 +678,108 @@ final class VoiceMemoService {
     }
   }
 
+  Future<MemoIntentClassification> _classifyIntent({
+    required String utterance,
+    required bool memoActive,
+  }) async {
+    final boundedUtterance = utterance.length <= maximumIntentInputCharacters
+        ? utterance
+        : utterance.substring(0, maximumIntentInputCharacters);
+    final instructions = buildIntentClassificationInstructions(
+      memoActive: memoActive,
+    );
+    try {
+      final modelPath = await _modelPathProvider();
+      if (modelPath == null) {
+        throw StateError('memo_model_missing');
+      }
+      if (!promptFitsContextBudget(
+        instructions: instructions,
+        transcript: boundedUtterance,
+      )) {
+        throw StateError('prompt_too_long');
+      }
+      final result = await _client.correct(
+        GemmaCorrectionRequest(
+          modelPath: modelPath,
+          modelId: gemma4E4bModel.id,
+          instructions: instructions,
+          transcript: boundedUtterance,
+          timeoutMs: intentTimeout.inMilliseconds,
+          task: GemmaTextTask.memoIntent,
+        ),
+      );
+      final parsed = parseIntentClassification(
+        result.correctedText,
+        utterance: boundedUtterance,
+      );
+      log(
+        'Memo',
+        '[WorkBench][Memo] state=intent_classified '
+            'intent=${parsed.intent.wireName} active=$memoActive '
+            'provider=${result.provider} source=gemma '
+            'has_content=${parsed.content.isNotEmpty} '
+            'inference_ms=${result.inferenceMs}',
+      );
+      return parsed;
+    } on Object catch (error) {
+      final fallback = classifyIntentFallback(
+        boundedUtterance,
+        memoActive: memoActive,
+      );
+      log(
+        'Memo',
+        '[WorkBench][Memo] state=intent_fallback '
+            'intent=${fallback.intent.wireName} active=$memoActive '
+            'error_code=${_errorCode(error)}',
+        isError: true,
+      );
+      return fallback;
+    }
+  }
+
   void _startMemo({
     required String segmentId,
     required String rawTranscript,
-    required String memoText,
-    required String? finalTranscript,
+    required String initialContent,
+    required String finalTranscript,
   }) {
     final now = _now();
-    final id = 'memo-${now.microsecondsSinceEpoch}';
-    final source = VoiceMemoSource(
-      segmentId: segmentId,
-      rawTranscript: rawTranscript.trim(),
-      memoText: memoText.trim(),
-      finalTranscript: finalTranscript?.trim(),
-    );
+    final id = _newMemoId(now);
+    final trimmedContent = initialContent.trim();
+    final sources = trimmedContent.isEmpty
+        ? const <VoiceMemoSource>[]
+        : <VoiceMemoSource>[
+            VoiceMemoSource(
+              segmentId: segmentId,
+              rawTranscript: rawTranscript.trim(),
+              memoText: trimmedContent,
+              finalTranscript: finalTranscript.trim(),
+            ),
+          ];
     final record = VoiceMemoRecord(
       id: id,
       status: VoiceMemoStatus.listening,
       note: '',
-      sources: <VoiceMemoSource>[source],
+      sources: sources,
       revision: 0,
       createdAt: now,
       updatedAt: now,
     );
     _records[id] = record;
     _activeId = id;
-    _activationSegmentId = segmentId;
     _segmentOwners[segmentId] = id;
-    if (finalTranscript == null) {
-      _awaitingFinalSegments.add(segmentId);
-    }
-    _inputRevision++;
-    _generatedInputRevision = -1;
+    _markCompletedSegment(segmentId);
+    _inputRevision = sources.isEmpty ? 0 : 1;
+    _generatedInputRevision = sources.isEmpty ? 0 : -1;
     _persist(record);
-    _armSilenceTimer(totalSilenceDuration);
     onChanged();
     log(
       'Memo',
       '[WorkBench][Memo] state=started source=live '
-          'has_initial_text=${memoText.trim().isNotEmpty}',
+          'has_initial_text=${trimmedContent.isNotEmpty}',
     );
-    if (finalTranscript != null && memoText.trim().isNotEmpty) {
+    if (trimmedContent.isNotEmpty) {
       _requestGeneration();
     }
   }
@@ -425,6 +857,23 @@ final class VoiceMemoService {
     _prunePendingSegments(now);
   }
 
+  void _rememberPendingFinal(
+    String segmentId,
+    String rawTranscript,
+    String finalTranscript,
+  ) {
+    final now = _now();
+    final pending = _pendingSegments.putIfAbsent(
+      segmentId,
+      () => _PendingMemoSegment(observedAt: now),
+    );
+    pending
+      ..rawTranscript ??= rawTranscript.trim()
+      ..finalTranscript = finalTranscript.trim()
+      ..observedAt = now;
+    _prunePendingSegments(now);
+  }
+
   void _prunePendingSegments(DateTime now) {
     _pendingSegments.removeWhere(
       (_, pending) =>
@@ -435,7 +884,7 @@ final class VoiceMemoService {
     }
   }
 
-  void _claimPendingSegments(String activationSegmentId) {
+  Future<void> _claimPendingSegments(String activationSegmentId) async {
     final active = activeMemo;
     if (active == null) {
       return;
@@ -448,32 +897,36 @@ final class VoiceMemoService {
       return;
     }
 
-    DateTime? latestEndedAt = entries[activationIndex].value.endedAt;
-    var hasOpenSegment = false;
+    final claimedFinals = <MapEntry<String, _PendingMemoSegment>>[];
     for (var index = activationIndex + 1; index < entries.length; index++) {
       final entry = entries[index];
       final segmentId = entry.key;
       final pending = entry.value;
       _segmentOwners[segmentId] = active.id;
-      if (pending.startedAt != null && pending.endedAt == null) {
-        _openSegments.add(segmentId);
-        hasOpenSegment = true;
-      }
       final rawTranscript = pending.rawTranscript;
+      final finalTranscript = pending.finalTranscript;
+      if (finalTranscript != null && finalTranscript.isNotEmpty) {
+        claimedFinals.add(entry);
+        continue;
+      }
+      if (pending.startedAt != null &&
+          pending.endedAt == null &&
+          (rawTranscript == null || rawTranscript.isEmpty)) {
+        _openSegments.add(segmentId);
+      }
       if (rawTranscript == null || rawTranscript.isEmpty) {
         _awaitingRawSegments.add(segmentId);
       } else {
         _awaitingFinalSegments.add(segmentId);
-        _upsertSource(
-          segmentId: segmentId,
-          rawTranscript: rawTranscript,
-          memoText: rawTranscript,
-        );
-      }
-      final endedAt = pending.endedAt;
-      if (endedAt != null &&
-          (latestEndedAt == null || endedAt.isAfter(latestEndedAt))) {
-        latestEndedAt = endedAt;
+        if (_isActiveControlCandidate(rawTranscript)) {
+          _pendingControlRawTranscripts[segmentId] = rawTranscript;
+        } else {
+          _upsertSource(
+            segmentId: segmentId,
+            rawTranscript: rawTranscript,
+            memoText: rawTranscript,
+          );
+        }
       }
     }
 
@@ -481,20 +934,25 @@ final class VoiceMemoService {
       _pendingSegments.remove(entry.key);
     }
 
-    if (hasOpenSegment) {
-      _cancelSilenceTimer();
-    } else if (latestEndedAt != null) {
-      final elapsed = _now().difference(latestEndedAt);
-      final remaining =
-          totalSilenceDuration - closedTurnSilenceDuration - elapsed;
-      _armSilenceTimer(remaining.isNegative ? Duration.zero : remaining);
-    }
     log(
       'Memo',
       '[WorkBench][Memo] state=pending_claimed '
           'segments=${max(0, entries.length - activationIndex - 1)} '
           'pending_raw=${_awaitingRawSegments.length}',
     );
+
+    for (final entry in claimedFinals) {
+      final current = activeMemo;
+      if (_disposed || current == null || current.id != active.id) {
+        break;
+      }
+      await _handleActiveFinalTranscript(
+        active: current,
+        segmentId: entry.key,
+        transcript: entry.value.finalTranscript!,
+        rawTranscript: entry.value.rawTranscript,
+      );
+    }
   }
 
   void _requestGeneration() {
@@ -518,6 +976,7 @@ final class VoiceMemoService {
         .where((text) => text.isNotEmpty)
         .toList(growable: false);
     if (utterances.isEmpty) {
+      _generatedInputRevision = max(_generatedInputRevision, _inputRevision);
       _finishIfSettled();
       return;
     }
@@ -539,6 +998,12 @@ final class VoiceMemoService {
         return;
       }
       final requestInput = _generationInput(current.note, utterances);
+      if (!promptFitsContextBudget(
+        instructions: memoInstructions,
+        transcript: requestInput,
+      )) {
+        throw StateError('prompt_too_long');
+      }
       final result = await _client.correct(
         GemmaCorrectionRequest(
           modelPath: modelPath,
@@ -621,31 +1086,29 @@ final class VoiceMemoService {
     if (encoded.length <= maximumGenerationInputCharacters) {
       return encoded;
     }
-    final available = max(
-      1,
-      maximumGenerationInputCharacters - currentNote.length - 64,
-    );
-    final newest = retained.last;
-    final clipped = newest.length <= available
-        ? newest
-        : newest.substring(newest.length - available);
-    return jsonEncode(<String, Object>{
-      'currentNote': currentNote,
-      'utterances': <String>[clipped],
-    });
-  }
-
-  void _armSilenceTimer(Duration duration) {
-    _cancelSilenceTimer();
-    _silenceTimer = Timer(duration, () {
-      _silenceTimer = null;
-      requestFinalize(reason: 'five_second_silence');
-    });
-  }
-
-  void _cancelSilenceTimer() {
-    _silenceTimer?.cancel();
-    _silenceTimer = null;
+    var clippedNote = currentNote;
+    var clippedUtterance = retained.last;
+    while (encoded.length > maximumGenerationInputCharacters &&
+        clippedUtterance.length > 1) {
+      final excess = encoded.length - maximumGenerationInputCharacters;
+      final cut = min(clippedUtterance.length - 1, max(1, excess));
+      clippedUtterance = clippedUtterance.substring(cut);
+      encoded = jsonEncode(<String, Object>{
+        'currentNote': clippedNote,
+        'utterances': <String>[clippedUtterance],
+      });
+    }
+    while (encoded.length > maximumGenerationInputCharacters &&
+        clippedNote.length > 1) {
+      final excess = encoded.length - maximumGenerationInputCharacters;
+      final cut = min(clippedNote.length - 1, max(1, excess));
+      clippedNote = clippedNote.substring(cut);
+      encoded = jsonEncode(<String, Object>{
+        'currentNote': clippedNote,
+        'utterances': <String>[clippedUtterance],
+      });
+    }
+    return encoded;
   }
 
   void _finishIfSettled() {
@@ -660,7 +1123,14 @@ final class VoiceMemoService {
     final awaitsRaw = _awaitingRawSegments.any(
       (segmentId) => _segmentOwners[segmentId] == owned,
     );
-    if (hasOpen || awaitsRaw || _generationActive || _generationRequested) {
+    final awaitsFinal = _awaitingFinalSegments.any(
+      (segmentId) => _segmentOwners[segmentId] == owned,
+    );
+    if (hasOpen ||
+        awaitsRaw ||
+        awaitsFinal ||
+        _generationActive ||
+        _generationRequested) {
       return;
     }
     _finalize(force: false, reason: 'settled');
@@ -671,7 +1141,6 @@ final class VoiceMemoService {
     if (active == null) {
       return;
     }
-    _cancelSilenceTimer();
     _finalizationTimer?.cancel();
     _finalizationTimer = null;
     final now = _now();
@@ -690,19 +1159,18 @@ final class VoiceMemoService {
     _records[active.id] = finalized;
     lastFinalizedId = active.id;
     _activeId = null;
-    _activationSegmentId = null;
     final completedSegments = _segmentOwners.entries
         .where((entry) => entry.value == active.id)
         .map((entry) => entry.key)
         .toList(growable: false);
-    _completedMemoSegments.addAll(completedSegments);
-    while (_completedMemoSegments.length > 256) {
-      _completedMemoSegments.remove(_completedMemoSegments.first);
+    for (final segmentId in completedSegments) {
+      _markCompletedSegment(segmentId);
     }
     _segmentOwners.removeWhere((_, memoId) => memoId == active.id);
     _openSegments.clear();
     _awaitingRawSegments.clear();
     _awaitingFinalSegments.clear();
+    _pendingControlRawTranscripts.clear();
     _persist(finalized);
     onChanged();
     log(
@@ -712,6 +1180,17 @@ final class VoiceMemoService {
           'characters=${finalized.note.length}',
     );
   }
+
+  void _markCompletedSegment(String segmentId) {
+    _completedMemoSegments.add(segmentId);
+    while (_completedMemoSegments.length > 256) {
+      _completedMemoSegments.remove(_completedMemoSegments.first);
+    }
+  }
+
+  bool _isActiveControlCandidate(String transcript) =>
+      MemoInvocation.hasWakeEvidence(transcript) ||
+      MemoInvocation.isStandaloneStopCandidate(transcript);
 
   void _setActive(VoiceMemoRecord record) {
     if (_activeId != record.id) {
@@ -723,7 +1202,12 @@ final class VoiceMemoService {
   }
 
   void _persist(VoiceMemoRecord record) {
-    final operation = _storageTail.then((_) => _store.save(record));
+    final operation = _storageTail.then((_) async {
+      final markdownPath = await _store.save(record);
+      if (markdownPath != null && !_disposed) {
+        onNoteSaved?.call(markdownPath);
+      }
+    });
     _storageTail = operation.then<void>(
       (_) {},
       onError: (Object error) {
@@ -735,6 +1219,15 @@ final class VoiceMemoService {
         );
       },
     );
+  }
+
+  static String _newMemoId(DateTime utcNow) {
+    String two(int value) => value.toString().padLeft(2, '0');
+    final date = '${utcNow.year}${two(utcNow.month)}${two(utcNow.day)}';
+    final time =
+        '${two(utcNow.hour)}${two(utcNow.minute)}${two(utcNow.second)}';
+    final micros = utcNow.microsecond.toString().padLeft(6, '0');
+    return 'memo-$date-$time-$micros';
   }
 
   static VoiceMemoSource? _sourceFor(
@@ -771,7 +1264,11 @@ final class VoiceMemoService {
     if (value.contains('memo_model_missing')) {
       return 'model_missing';
     }
+    if (value.contains('prompt_too_long')) {
+      return 'prompt_too_long';
+    }
     return switch (error) {
+      GemmaCorrectionClientException _ => error.code,
       FormatException _ => 'invalid_output',
       TimeoutException _ => 'timeout',
       StateError _ => 'invalid_state',
@@ -792,7 +1289,6 @@ final class VoiceMemoService {
       return;
     }
     _disposed = true;
-    _cancelSilenceTimer();
     _finalizationTimer?.cancel();
     _finalizationTimer = null;
     await _storageTail;
@@ -818,4 +1314,5 @@ final class _PendingMemoSegment {
   DateTime? startedAt;
   DateTime? endedAt;
   String? rawTranscript;
+  String? finalTranscript;
 }

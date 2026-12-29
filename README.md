@@ -136,13 +136,19 @@ gesture checks, custom firmware options and recovery limits.
   of audio overlap. Exact overlap words are removed when text is appended to
   one conversation file. The correction queue is
   durable and never blocks capture, VAD, or STT.
-- Recognizes a leading `Hey Memo` locally, including conservative Gemma
-  correction of plausible acoustic variants, and consumes the following live
-  turns without sending them to the agent WebSocket. Gemma revises the
-  app-private memo after each corrected utterance. The Conversation tab shows
-  the live and saved note, five seconds of total silence finalizes it, and the
-  G2 page keeps `Double Tap to finish` above the bounded live draft and lets
-  swipe down/up page forward/back through longer notes.
+- Recognizes a leading `Hey Memo` locally (including conservative Gemma
+  correction of plausible acoustic variants) and runs Gemma intent
+  classification (`memo_intent`) to start continuous note-taking on requests
+  such as `Hey Memo, take a note` and stop on commands such as `Hey Memo, stop`,
+  `Hey Memo, stop taking note`, or `end taking note`. While active, Work Bench
+  continuously transcribes speech (including rollover chunks), translates
+  non-English utterances to English, and revises the note as a Markdown `.md`
+  file without a silence timeout and without routing to the agent WebSocket.
+  When a shared folder is selected under **Tools → File storage**, each note is
+  also exported as `<memo-id>.md` (`text/markdown`) so other apps can read it
+  directly. The Conversation tab shows the live and saved note, and the G2 page
+  keeps `Double Tap to finish` above the bounded live draft with swipe down/up
+  paging.
 - Saves up to eight authenticated agent servers under **Tools → Agent
   connection**. Every server entry has a different IPv4 address plus its own
   port, authentication secret, upgrade-header mode, status, FIFO, retry

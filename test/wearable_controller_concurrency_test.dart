@@ -220,6 +220,30 @@ void main() {
     );
   });
 
+  test('memo commands and active memo utterances stay ineligible for agent routing', () {
+    expect(
+      correctionOutcomeForSkipReason('memo_command'),
+      TranscriptCorrectionOutcome.ineligible,
+    );
+    expect(
+      correctionOutcomeForSkipReason('memo_active'),
+      TranscriptCorrectionOutcome.ineligible,
+    );
+    expect(
+      finalTranscriptCanRoute(
+        const FinalTranscriptDelivery(
+          segmentId: 'seg-memo',
+          rawTranscript: 'Hey Memo, take a note',
+          transcript: 'Hey Memo, take a note',
+          isCorrected: false,
+          correctionOutcome: TranscriptCorrectionOutcome.ineligible,
+          correctionFailureReason: 'memo_command',
+        ),
+      ),
+      isFalse,
+    );
+  });
+
   test('other gestures remain available to the normal gesture flow', () {
     for (final gestureType in <int>[0, 1, 2, 4]) {
       expect(

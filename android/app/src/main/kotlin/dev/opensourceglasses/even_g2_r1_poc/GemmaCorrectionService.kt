@@ -206,6 +206,10 @@ class GemmaCorrectionService : Service() {
 
         val userMessage =
             when (task) {
+                TASK_MEMO_INTENT ->
+                    "Classify the voice memo intent of the speech below. " +
+                        "Return only the requested JSON object." +
+                        "\n\n<utterance>\n$transcript\n</utterance>"
                 TASK_MEMO_REVISION ->
                     "Revise the voice memo using the JSON source below. " +
                         "Return only the complete updated memo text.\n\n$transcript"
@@ -514,12 +518,14 @@ class GemmaCorrectionService : Service() {
         private const val MAX_TRANSCRIPT_CHARACTERS = 6_000
         private const val TASK_TRANSCRIPT_CORRECTION = "transcript_correction"
         private const val TASK_WAKE_MATCH = "wake_match"
+        private const val TASK_MEMO_INTENT = "memo_intent"
         private const val TASK_MEMO_REVISION = "memo_revision"
         private const val TASK_TRANSLATE_TO_EN = "translate_to_en"
         private val SUPPORTED_TASKS =
             setOf(
                 TASK_TRANSCRIPT_CORRECTION,
                 TASK_WAKE_MATCH,
+                TASK_MEMO_INTENT,
                 TASK_MEMO_REVISION,
                 TASK_TRANSLATE_TO_EN,
             )

@@ -782,7 +782,7 @@ String? _selectDetectedLanguage(List<String> languages) {
     return null;
   }
   for (final language in languages) {
-    if (language == 'zh' || language == 'ja' || language == 'yue') {
+    if (language != 'en') {
       return language;
     }
   }

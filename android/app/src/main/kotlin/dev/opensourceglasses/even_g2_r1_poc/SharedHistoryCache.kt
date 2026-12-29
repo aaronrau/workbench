@@ -635,10 +635,12 @@ internal class SharedHistoryCache(
     }
 
     @Synchronized
-    fun indexExportedFile(source: File) {
+    fun indexExportedFile(source: File): Boolean {
         val modifiedAt =
             source.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
-        indexFile(writableDatabase, source.name, modifiedAt) { readText(source) }
+        return indexFile(writableDatabase, source.name, modifiedAt) {
+            readText(source)
+        }
     }
 
     private fun indexFile(
@@ -646,15 +648,15 @@ internal class SharedHistoryCache(
         name: String,
         modifiedAt: Long,
         readContent: () -> String,
-    ) {
-        val classified = classify(name) ?: return
+    ): Boolean {
+        val classified = classify(name) ?: return false
         when (classified.kind) {
             SharedHistoryFileKind.sentMessage,
             SharedHistoryFileKind.receivedMessage,
             -> {
                 val text = readContent()
                 if (text.isEmpty()) {
-                    return
+                    return false
                 }
                 val direction =
                     if (classified.kind == SharedHistoryFileKind.sentMessage) {
@@ -675,6 +677,7 @@ internal class SharedHistoryCache(
                     values,
                     SQLiteDatabase.CONFLICT_REPLACE,
                 )
+                return true
             }
             SharedHistoryFileKind.rawTranscript,
             SharedHistoryFileKind.legacyTranscript,
@@ -706,7 +709,7 @@ internal class SharedHistoryCache(
                         readContent()
                     }
                 if (value.isEmpty()) {
-                    return
+                    return false
                 }
                 database.execSQL(
                     """
@@ -717,6 +720,7 @@ internal class SharedHistoryCache(
                     """.trimIndent(),
                     arrayOf<Any>(value, modifiedAt, classified.id),
                 )
+                return true
             }
         }
     }

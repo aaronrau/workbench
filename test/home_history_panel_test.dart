@@ -1265,6 +1265,92 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('shows continuous Hey Memo guidance and empty-note states on phone viewport', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      _app(
+        const HomeHistoryPanel(
+          events: <PooledLog>[],
+          conversations: <SharedConversationTurn>[],
+          analysisEnabled: false,
+          needsEnrollment: false,
+          analysisState: 'disabled',
+          knownSpeakerCount: 0,
+          pendingConversationCount: 0,
+          isLoadingConversations: false,
+          isStorageBusy: false,
+        ),
+      ),
+    );
+    await tester.tap(find.text('Conversation'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Hey Memo, take a note'), findsOneWidget);
+    expect(find.textContaining('Hey Memo, stop'), findsOneWidget);
+
+    final now = DateTime(2026, 1, 2, 3, 4);
+    await tester.pumpWidget(
+      _app(
+        HomeHistoryPanel(
+          events: const <PooledLog>[],
+          conversations: const <SharedConversationTurn>[],
+          sharedFolderName: 'Notes',
+          voiceMemos: <VoiceMemoRecord>[
+            VoiceMemoRecord(
+              id: 'memo-listening',
+              status: VoiceMemoStatus.listening,
+              note: '',
+              sources: const <VoiceMemoSource>[],
+              revision: 0,
+              createdAt: now,
+              updatedAt: now,
+            ),
+            VoiceMemoRecord(
+              id: 'memo-exported',
+              status: VoiceMemoStatus.finalized,
+              note: 'Meeting summary\n- Ship on Friday',
+              sources: const <VoiceMemoSource>[
+                VoiceMemoSource(
+                  segmentId: 'seg-1',
+                  rawTranscript: 'Ship on Friday',
+                  memoText: 'Ship on Friday',
+                ),
+              ],
+              revision: 1,
+              createdAt: now.subtract(const Duration(seconds: 30)),
+              updatedAt: now.subtract(const Duration(seconds: 30)),
+              finalizedAt: now.subtract(const Duration(seconds: 30)),
+            ),
+            VoiceMemoRecord(
+              id: 'memo-empty-saved',
+              status: VoiceMemoStatus.finalized,
+              note: '',
+              sources: const <VoiceMemoSource>[],
+              revision: 0,
+              createdAt: now.subtract(const Duration(minutes: 1)),
+              updatedAt: now.subtract(const Duration(minutes: 1)),
+              finalizedAt: now.subtract(const Duration(minutes: 1)),
+            ),
+          ],
+          analysisEnabled: false,
+          needsEnrollment: false,
+          analysisState: 'disabled',
+          knownSpeakerCount: 0,
+          pendingConversationCount: 0,
+          isLoadingConversations: false,
+          isStorageBusy: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Listening for notes…'), findsOneWidget);
+    expect(find.text('No dictated content.'), findsOneWidget);
+    expect(find.textContaining('memo-exported.md in Notes'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('shows only the thirty most recent supplied events', (
     tester,
   ) async {
