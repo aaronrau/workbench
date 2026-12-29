@@ -119,18 +119,23 @@ final class VoiceMemoService {
   bool get isActive => activeMemo?.isActive ?? false;
   bool get isFinalizing => activeMemo?.status == VoiceMemoStatus.finalizing;
 
+  /// Live line-by-line transcript feed for the G2 glasses while a memo is
+  /// active: empty on trigger (so the glasses stay on one listening header
+  /// line) and one newline-separated line per captured transcript as it
+  /// arrives.
   String get displayText {
     final active = activeMemo;
     if (active == null) {
       return '';
     }
-    if (active.note.trim().isNotEmpty) {
-      return active.note.trim();
+    final transcripts = active.sources
+        .map((source) => source.memoText.trim())
+        .where((text) => text.isNotEmpty)
+        .toList(growable: false);
+    if (transcripts.isNotEmpty) {
+      return transcripts.join('\n');
     }
-    final dictated = _fallbackNote(active.sources);
-    return dictated.isEmpty
-        ? 'Listening for notes. Say "Hey Memo, stop" to finish.'
-        : dictated;
+    return active.note.trim();
   }
 
   static String buildIntentClassificationInstructions({

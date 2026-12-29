@@ -997,6 +997,7 @@ final class G2Connection {
     _requireConnected();
     _fullPageTextActive = false;
     final wasActive = _memoDisplayActive;
+    final previousNote = _memoDisplayNote;
     final wasAtLastPage =
         _memoDisplayPages.isEmpty ||
         _memoDisplayPageIndex >= _memoDisplayPages.length - 1;
@@ -1006,7 +1007,8 @@ final class G2Connection {
       _memoDisplayNote,
       status: _memoDisplayStatus,
     );
-    if (!wasActive || wasAtLastPage) {
+    final noteChanged = _memoDisplayNote != previousNote;
+    if (!wasActive || noteChanged || wasAtLastPage) {
       _memoDisplayPageIndex = _memoDisplayPages.length - 1;
     } else {
       _memoDisplayPageIndex = _memoDisplayPageIndex.clamp(
@@ -1022,7 +1024,7 @@ final class G2Connection {
     if (!_memoDisplayActive || !_pageCreated) {
       _memoDisplayActive = true;
       await _createMemoPage();
-    } else {
+    } else if (_lastPageContent != _currentMemoPage) {
       await _sendPayload(
         G2Ids.serviceEvenHub,
         _protocol.updateText(_currentMemoPage),
@@ -1105,7 +1107,7 @@ final class G2Connection {
     if (runes.length <= G2Protocol.maximumMemoRunes) {
       return normalized;
     }
-    return '${String.fromCharCodes(runes.take(G2Protocol.maximumMemoRunes - 1))}…';
+    return '…${String.fromCharCodes(runes.skip(runes.length - (G2Protocol.maximumMemoRunes - 1)))}';
   }
 
   String get _currentMemoPage => _memoDisplayPages.isEmpty
