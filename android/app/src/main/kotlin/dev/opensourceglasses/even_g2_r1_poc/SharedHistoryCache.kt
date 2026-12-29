@@ -7,6 +7,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import java.io.File
 
+internal const val CORRECTION_PROMPT_FILE_NAME = "workbench-correction-prompt.txt"
+
 /**
  * App-private SQLite index for the Files-visible history.
  *
@@ -23,7 +25,7 @@ internal class SharedHistoryCache(
     ) {
     companion object {
         private const val DATABASE_NAME = "workbench_shared_history.db"
-        private const val DATABASE_VERSION = 4
+        private const val DATABASE_VERSION = 5
         private const val RECOVERY_SNAPSHOT_VERSION = 1
         private const val MAX_RECOVERY_SNAPSHOT_BYTES = 128L * 1024L * 1024L
 
@@ -113,6 +115,7 @@ internal class SharedHistoryCache(
             """.trimIndent(),
         )
         createConversationTable(database)
+        createConversationLookupIndex(database)
         database.execSQL(
             "CREATE INDEX transcripts_updated_idx " +
                 "ON $TABLE_TRANSCRIPTS(updated_at_millis DESC)",
@@ -145,6 +148,16 @@ internal class SharedHistoryCache(
             // can reach the expanded retained history window.
             database.delete(TABLE_META, null, null)
         }
+        if (oldVersion < 5) {
+            createConversationLookupIndex(database)
+        }
+    }
+
+    private fun createConversationLookupIndex(database: SQLiteDatabase) {
+        database.execSQL(
+            "CREATE INDEX IF NOT EXISTS conversation_id_idx " +
+                "ON $TABLE_CONVERSATIONS(conversation_id)",
+        )
     }
 
     @Synchronized
@@ -171,44 +184,73 @@ internal class SharedHistoryCache(
     fun hasMessageSnapshot(): Boolean =
         hasSnapshot(META_MESSAGES_SNAPSHOT)
 
-    @Synchronized
-    fun replaceTranscripts(entries: List<Map<String, Any?>>) {
-        writableDatabase.runInTransaction {
-            delete(TABLE_TRANSCRIPTS, null, null)
-            for (entry in entries) {
-                val id = (entry["id"] as? String)?.trim().orEmpty()
-                val originalText =
-                    (entry["originalText"] as? String)?.trim().orEmpty()
-                val updatedAtMillis =
-                    (entry["updatedAtMillis"] as? Number)?.toLong()
-                if (id.isEmpty() ||
-                    originalText.isEmpty() ||
-                    updatedAtMillis == null
-                ) {
-                    continue
-                }
-                val values =
-                    ContentValues().apply {
-                        put("transcript_id", id)
-                        put("raw_text", originalText)
-                        putNullableText(
-                            "corrected_text",
-                            entry["correctedText"] as? String,
-                        )
-                        putNullableText(
-                            "audio_file_name",
-                            entry["audioFileName"] as? String,
-                        )
-                        put("updated_at_millis", updatedAtMillis)
-                    }
-                insertWithOnConflict(
-                    TABLE_TRANSCRIPTS,
-                    null,
-                    values,
-                    SQLiteDatabase.CONFLICT_REPLACE,
+    /**
+     * Build refreshes in private scratch storage. Provider I/O never holds the
+     * live history lock and only one file's text is needed at a time. A failed
+     * refresh leaves the last complete snapshot available.
+     */
+    fun rebuildFromDocuments(
+        cacheDir: File,
+        messages: Boolean,
+        enumerate: ((String, String, Long?) -> Unit) -> Unit,
+        resolveIndexedTime: (String) -> Long?,
+        readDocument: (String) -> String,
+        stillCurrent: () -> Boolean,
+    ) {
+        val file = File.createTempFile("history-scan-", ".db", cacheDir)
+        try {
+            SQLiteDatabase.openOrCreateDatabase(file, null).use { staging ->
+                createRecoverySnapshotTables(staging)
+                staging.execSQL(
+                    "CREATE TABLE documents (name TEXT PRIMARY KEY, uri TEXT, modified INTEGER)",
                 )
+                staging.runInTransaction {
+                    // Provider rows come first. Only probe a saved URI when
+                    // the provider omitted that name from its listing.
+                    compileStatement(
+                        "INSERT OR IGNORE INTO documents VALUES (?, ?, ?)",
+                    ).use { insert ->
+                        enumerate { name, uri, modified ->
+                            val isMessage = name.endsWith(".message.txt", ignoreCase = true)
+                            if (isMessage == messages && classify(name) != null) {
+                                insert.bindString(1, name)
+                                insert.bindString(2, uri)
+                                if (modified == null) {
+                                    insert.bindNull(3)
+                                } else {
+                                    insert.bindLong(3, modified)
+                                }
+                                insert.execute()
+                            }
+                        }
+                    }
+                    rawQuery("SELECT name, uri, modified FROM documents", null).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val uri = cursor.getString(1)
+                            val modified =
+                                if (cursor.isNull(2)) {
+                                    resolveIndexedTime(uri) ?: continue
+                                } else {
+                                    cursor.getLong(2)
+                                }
+                            indexFile(this, cursor.getString(0), modified) { readDocument(uri) }
+                        }
+                    }
+                }
+                synchronized(this) {
+                    check(stillCurrent()) { "The selected folder changed during refresh." }
+                    val table = if (messages) TABLE_MESSAGES else TABLE_TRANSCRIPTS
+                    val columns = if (messages) MESSAGE_COLUMNS else TRANSCRIPT_COLUMNS
+                    val key = if (messages) META_MESSAGES_SNAPSHOT else META_TRANSCRIPTS_SNAPSHOT
+                    writableDatabase.runInTransaction {
+                        delete(table, null, null)
+                        copyTable(staging, this, table, columns)
+                        markSnapshot(this, key)
+                    }
+                }
             }
-            markSnapshot(this, META_TRANSCRIPTS_SNAPSHOT)
+        } finally {
+            SQLiteDatabase.deleteDatabase(file)
         }
     }
 
@@ -320,41 +362,6 @@ internal class SharedHistoryCache(
     }
 
     @Synchronized
-    fun replaceMessages(entries: List<Map<String, Any?>>) {
-        writableDatabase.runInTransaction {
-            delete(TABLE_MESSAGES, null, null)
-            for (entry in entries) {
-                val id = (entry["id"] as? String)?.trim().orEmpty()
-                val direction = entry["direction"] as? String
-                val text = (entry["text"] as? String)?.trim().orEmpty()
-                val updatedAtMillis =
-                    (entry["updatedAtMillis"] as? Number)?.toLong()
-                if (id.isEmpty() ||
-                    direction !in setOf("sent", "received") ||
-                    text.isEmpty() ||
-                    updatedAtMillis == null
-                ) {
-                    continue
-                }
-                val values =
-                    ContentValues().apply {
-                        put("message_id", id)
-                        put("direction", direction)
-                        put("message_text", text)
-                        put("updated_at_millis", updatedAtMillis)
-                    }
-                insertWithOnConflict(
-                    TABLE_MESSAGES,
-                    null,
-                    values,
-                    SQLiteDatabase.CONFLICT_REPLACE,
-                )
-            }
-            markSnapshot(this, META_MESSAGES_SNAPSHOT)
-        }
-    }
-
-    @Synchronized
     fun listTranscripts(): List<Map<String, Any?>> {
         val entries = mutableListOf<Map<String, Any?>>()
         readableDatabase.query(
@@ -460,16 +467,18 @@ internal class SharedHistoryCache(
     }
 
     @Synchronized
-    fun replaceConversationTurns(entries: List<Map<String, Any?>>) {
+    fun replaceConversationTurns(entries: List<Map<String, Any?>>): Boolean {
         val conversationIds =
             entries
                 .mapNotNull { (it["conversationId"] as? String)?.trim() }
                 .filter { it.isNotEmpty() }
                 .toSet()
-        if (conversationIds.isEmpty()) {
-            return
-        }
-        writableDatabase.runInTransaction {
+        if (conversationIds.isEmpty()) return false
+        val rows = entries.mapNotNull(::conversationValues)
+        return writableDatabase.runInTransaction {
+            if (sameConversationTurns(this, conversationIds, rows)) {
+                return@runInTransaction false
+            }
             for (conversationId in conversationIds) {
                 delete(
                     TABLE_CONVERSATIONS,
@@ -477,60 +486,104 @@ internal class SharedHistoryCache(
                     arrayOf(conversationId),
                 )
             }
-            for (entry in entries) {
-                val id = (entry["id"] as? String)?.trim().orEmpty()
-                val conversationId =
-                    (entry["conversationId"] as? String)?.trim().orEmpty()
-                val speakerId =
-                    (entry["speakerId"] as? String)?.trim().orEmpty()
-                val speakerLabel =
-                    (entry["speakerLabel"] as? String)?.trim().orEmpty()
-                val text = (entry["text"] as? String)?.trim().orEmpty()
-                val startMs = (entry["startMs"] as? Number)?.toLong()
-                val endMs = (entry["endMs"] as? Number)?.toLong()
-                val confidence =
-                    (entry["confidence"] as? Number)?.toDouble()
-                val updatedAtMillis =
-                    (entry["updatedAtMillis"] as? Number)?.toLong()
-                if (id.isEmpty() ||
-                    conversationId.isEmpty() ||
-                    speakerId.isEmpty() ||
-                    speakerLabel.isEmpty() ||
-                    text.isEmpty() ||
-                    startMs == null ||
-                    endMs == null ||
-                    endMs <= startMs ||
-                    confidence == null ||
-                    !confidence.isFinite() ||
-                    updatedAtMillis == null
-                ) {
-                    continue
-                }
+            for (row in rows) {
                 insertWithOnConflict(
                     TABLE_CONVERSATIONS,
                     null,
-                    ContentValues().apply {
-                        put("turn_id", id)
-                        put("conversation_id", conversationId)
-                        put("speaker_id", speakerId)
-                        put("speaker_label", speakerLabel)
-                        put("turn_text", text.take(MAX_TEXT_CHARACTERS))
-                        put("start_ms", startMs)
-                        put("end_ms", endMs)
-                        put("confidence", confidence.coerceIn(0.0, 1.0))
-                        put(
-                            "is_primary",
-                            if (entry["isPrimary"] == true) 1 else 0,
-                        )
-                        put(
-                            "is_overlap",
-                            if (entry["isOverlap"] == true) 1 else 0,
-                        )
-                        put("updated_at_millis", updatedAtMillis)
-                    },
+                    row,
                     SQLiteDatabase.CONFLICT_REPLACE,
                 )
             }
+            true
+        }
+    }
+
+    // Startup replays saved conversations. Check membership as well as all
+    // stored fields so removed turns and speaker-only edits still get saved.
+    private fun sameConversationTurns(
+        database: SQLiteDatabase,
+        ids: Set<String>,
+        rows: List<ContentValues>,
+    ): Boolean {
+        val byId = rows.associateBy { it.getAsString("turn_id") }
+        if (byId.size != rows.size) return false
+        var matched = 0
+        for (batch in ids.chunked(200)) {
+            val placeholders = batch.joinToString(",") { "?" }
+            database.query(
+                TABLE_CONVERSATIONS,
+                CONVERSATION_COLUMNS,
+                "conversation_id IN ($placeholders)",
+                batch.toTypedArray(),
+                null,
+                null,
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val row = byId[cursor.getString(0)] ?: return false
+                    for ((index, name) in CONVERSATION_COLUMNS.withIndex()) {
+                        val equal =
+                            when (val value = row.get(name)) {
+                                is Double -> value == cursor.getDouble(index)
+                                is Number -> value.toLong() == cursor.getLong(index)
+                                else -> value == cursor.getString(index)
+                            }
+                        if (!equal) return false
+                    }
+                    matched++
+                }
+            }
+        }
+        return matched == rows.size
+    }
+
+    private fun conversationValues(entry: Map<String, Any?>): ContentValues? {
+        val id = (entry["id"] as? String)?.trim().orEmpty()
+        val conversationId =
+            (entry["conversationId"] as? String)?.trim().orEmpty()
+        val speakerId =
+            (entry["speakerId"] as? String)?.trim().orEmpty()
+        val speakerLabel =
+            (entry["speakerLabel"] as? String)?.trim().orEmpty()
+        val text = (entry["text"] as? String)?.trim().orEmpty()
+        val startMs = (entry["startMs"] as? Number)?.toLong()
+        val endMs = (entry["endMs"] as? Number)?.toLong()
+        val confidence =
+            (entry["confidence"] as? Number)?.toDouble()
+        val updatedAtMillis =
+            (entry["updatedAtMillis"] as? Number)?.toLong()
+        if (id.isEmpty() ||
+            conversationId.isEmpty() ||
+            speakerId.isEmpty() ||
+            speakerLabel.isEmpty() ||
+            text.isEmpty() ||
+            startMs == null ||
+            endMs == null ||
+            endMs <= startMs ||
+            confidence == null ||
+            !confidence.isFinite() ||
+            updatedAtMillis == null
+        ) {
+            return null
+        }
+        return ContentValues().apply {
+            put("turn_id", id)
+            put("conversation_id", conversationId)
+            put("speaker_id", speakerId)
+            put("speaker_label", speakerLabel)
+            put("turn_text", text.take(MAX_TEXT_CHARACTERS))
+            put("start_ms", startMs)
+            put("end_ms", endMs)
+            put("confidence", confidence.coerceIn(0.0, 1.0))
+            put(
+                "is_primary",
+                if (entry["isPrimary"] == true) 1 else 0,
+            )
+            put(
+                "is_overlap",
+                if (entry["isOverlap"] == true) 1 else 0,
+            )
+            put("updated_at_millis", updatedAtMillis)
         }
     }
 
@@ -583,15 +636,23 @@ internal class SharedHistoryCache(
 
     @Synchronized
     fun indexExportedFile(source: File) {
-        val classified = classify(source.name) ?: return
         val modifiedAt =
             source.lastModified().takeIf { it > 0 } ?: System.currentTimeMillis()
-        val database = writableDatabase
+        indexFile(writableDatabase, source.name, modifiedAt) { readText(source) }
+    }
+
+    private fun indexFile(
+        database: SQLiteDatabase,
+        name: String,
+        modifiedAt: Long,
+        readContent: () -> String,
+    ) {
+        val classified = classify(name) ?: return
         when (classified.kind) {
             SharedHistoryFileKind.sentMessage,
             SharedHistoryFileKind.receivedMessage,
             -> {
-                val text = readText(source)
+                val text = readContent()
                 if (text.isEmpty()) {
                     return
                 }
@@ -603,7 +664,7 @@ internal class SharedHistoryCache(
                     }
                 val values =
                     ContentValues().apply {
-                        put("message_id", source.name)
+                        put("message_id", name)
                         put("direction", direction)
                         put("message_text", text)
                         put("updated_at_millis", modifiedAt)
@@ -640,9 +701,9 @@ internal class SharedHistoryCache(
                     }
                 val value =
                     if (classified.kind == SharedHistoryFileKind.audio) {
-                        source.name
+                        name
                     } else {
-                        readText(source)
+                        readContent()
                     }
                 if (value.isEmpty()) {
                     return
@@ -654,7 +715,7 @@ internal class SharedHistoryCache(
                         updated_at_millis = MAX(updated_at_millis, ?)
                     WHERE transcript_id = ?
                     """.trimIndent(),
-                    arrayOf(value, modifiedAt, classified.id),
+                    arrayOf<Any>(value, modifiedAt, classified.id),
                 )
             }
         }
@@ -1042,7 +1103,7 @@ internal class SharedHistoryCache(
     private fun classify(name: String): SharedHistoryFile? {
         val lower = name.lowercase()
         if (name.isEmpty() ||
-            lower == MainActivity.CORRECTION_PROMPT_FILE_NAME ||
+            lower == CORRECTION_PROMPT_FILE_NAME ||
             lower.endsWith(".part.wav") ||
             lower.endsWith(".moss.txt") ||
             lower.endsWith(".part.txt")
@@ -1125,18 +1186,6 @@ private enum class SharedHistoryFileKind {
     audio,
     sentMessage,
     receivedMessage,
-}
-
-private fun ContentValues.putNullableText(
-    key: String,
-    value: String?,
-) {
-    val trimmed = value?.trim().orEmpty()
-    if (trimmed.isEmpty()) {
-        putNull(key)
-    } else {
-        put(key, trimmed)
-    }
 }
 
 private fun android.database.Cursor.nullableString(index: Int): String? =

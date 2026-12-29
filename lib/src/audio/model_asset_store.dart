@@ -168,7 +168,9 @@ final class ModelAssetStore {
         );
       }
       final file = File('${directory.path}/$fileName');
-      if (definition.architecture == SpeechModelArchitecture.cohereTranscribe &&
+      if ((definition.architecture ==
+                  SpeechModelArchitecture.cohereTranscribe ||
+              definition.architecture == SpeechModelArchitecture.senseVoice) &&
           !await file.exists()) {
         final source = await _inboxFile(definition, fileName);
         if (source != null) {

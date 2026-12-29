@@ -7,7 +7,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPOSITORY_MODEL_ROOT=$SCRIPT_DIR/../models/stt
 
 usage() {
-  echo "Usage: $0 [--device ANDROID_SERIAL] {parakeet-110m|parakeet-0.6b|cohere-transcribe-2-nano}" >&2
+  echo "Usage: $0 [--device ANDROID_SERIAL] {parakeet-110m|parakeet-0.6b|cohere-transcribe-2-nano|sense-voice-small}" >&2
 }
 
 if [ "${1:-}" = "--device" ]; then
@@ -77,6 +77,12 @@ case "$MODEL_ID" in
     ARCHIVE_SHA256=9ebcb7a6e2717f685111d515e39e872bc54e9c2bd45c2b16a52e8b619b9cafb3
     MODEL_FILES="cohere-encoder.int8.onnx cohere-decoder.int8.onnx tokens.txt"
     ;;
+  sense-voice-small)
+    ARCHIVE_DIR_NAME=sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17
+    MODEL_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$ARCHIVE_DIR_NAME.tar.bz2
+    ARCHIVE_SHA256=7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e
+    MODEL_FILES="model.int8.onnx tokens.txt"
+    ;;
   parakeet-110m)
     MODEL_URL=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8.tar.bz2
     ARCHIVE_DIR_NAME=sherpa-onnx-nemo-parakeet_tdt_ctc_110m-en-36000-int8
@@ -126,7 +132,11 @@ expected_hash() {
       echo 2cf352c3c11f894d5bee528a5adbaa66751dd541655996085e3fb0d7a52ed706
       ;;
     model.int8.onnx)
-      echo 9177a9146cf32ee0cc8152276ef95116f312018d316be37ccf57f7efea81fc1a
+      if [ "$MODEL_ID" = "sense-voice-small" ]; then
+        echo c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51
+      else
+        echo 9177a9146cf32ee0cc8152276ef95116f312018d316be37ccf57f7efea81fc1a
+      fi
       ;;
     encoder.int8.onnx)
       echo acfc2b4456377e15d04f0243af540b7fe7c992f8d898d751cf134c3a55fd2247
@@ -140,6 +150,8 @@ expected_hash() {
     tokens.txt)
       if [ "$MODEL_ID" = "cohere-transcribe-2-nano" ]; then
         echo 21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899
+      elif [ "$MODEL_ID" = "sense-voice-small" ]; then
+        echo f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc
       elif [ "$MODEL_ID" = "parakeet-110m" ]; then
         echo 450e56bd2f036fe5b6aa821865838cc5aa9d8b0106134ce9a9ba0664abe6cd10
       else
@@ -166,7 +178,8 @@ for file in $MODEL_FILES; do
     sha256sum --check --status
 done
 
-if [ "$MODEL_ID" = "cohere-transcribe-2-nano" ] &&
+if { [ "$MODEL_ID" = "cohere-transcribe-2-nano" ] ||
+  [ "$MODEL_ID" = "sense-voice-small" ]; } &&
   ! adb_target shell run-as "$PACKAGE" true >/dev/null 2>&1; then
   import_root="/sdcard/Android/data/$PACKAGE/files/model-import"
   inbox="$import_root/$MODEL_ID"
@@ -182,7 +195,7 @@ if [ "$MODEL_ID" = "cohere-transcribe-2-nano" ] &&
     [ "$actual" = "$(expected_hash "$file")" ] || exit 1
     adb_target shell mv "$inbox/$file.part" "$inbox/$file"
   done
-  echo "Nano is ready for first launch or selection under Tools."
+  echo "$MODEL_ID is ready for first launch or selection under Tools."
   exit 0
 fi
 

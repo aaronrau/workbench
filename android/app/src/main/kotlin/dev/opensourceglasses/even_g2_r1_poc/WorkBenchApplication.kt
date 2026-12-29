@@ -15,6 +15,8 @@ import io.reactivex.plugins.RxJavaPlugins
  * still reach the thread's uncaught-exception handler.
  */
 class WorkBenchApplication : Application() {
+    internal val documentIndex by lazy { SharedDocumentIndex(this) }
+
     override fun onCreate() {
         super.onCreate()
         RxJavaPlugins.setErrorHandler { incoming ->

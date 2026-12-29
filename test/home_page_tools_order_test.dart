@@ -1,4 +1,6 @@
 import 'package:even_g2_r1_poc/src/audio/speech_model.dart';
+import 'package:even_g2_r1_poc/src/ble/ble_models.dart';
+import 'package:even_g2_r1_poc/src/protocol/g2_firmware.dart';
 import 'package:even_g2_r1_poc/src/startup/startup_state.dart';
 import 'package:even_g2_r1_poc/src/ui/home_page.dart';
 import 'package:even_g2_r1_poc/src/ui/workbench_theme.dart';
@@ -8,6 +10,55 @@ import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('Tools shows both firmware versions when lenses differ', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    ReactiveBlePlatform.instance = _FakeReactiveBlePlatform();
+    final controller = WearableController();
+    final versions = G2Firmware(
+      G2FirmwareVersion.parse('2.5.0.14')!,
+      G2FirmwareVersion.parse('2.5.0.15')!,
+    );
+    controller.g2
+      ..state = LinkState.connected
+      ..firmware = versions;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildWorkBenchTheme(),
+        home: HomePage(controller: controller),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.byTooltip('Tools'));
+    await tester.pump();
+    final status = find.text(versions.summary);
+    final scrollable = find
+        .descendant(
+          of: find.byWidgetPredicate(
+            (w) => w is ListView && w.padding == const EdgeInsets.all(16),
+          ),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    for (var step = 0; step < 24 && status.evaluate().isEmpty; step++) {
+      final position = tester.state<ScrollableState>(scrollable).position;
+      position.jumpTo(
+        (position.pixels + 430).clamp(0, position.maxScrollExtent),
+      );
+      await tester.pump();
+    }
+    expect(find.text('Diagnostics'), findsOneWidget);
+    await tester.ensureVisible(status);
+    await tester.pumpAndSettle();
+    expect(status, findsOneWidget);
+    expect(tester.getRect(status).right, lessThanOrEqualTo(390));
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
   testWidgets('shows agent connection first in Tools', (tester) async {
     await tester.binding.setSurfaceSize(const Size(390, 844));
     addTearDown(() => tester.binding.setSurfaceSize(null));

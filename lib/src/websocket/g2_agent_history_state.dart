@@ -1,4 +1,5 @@
 import 'agent_exchange_store.dart';
+import '../protocol/g2_display_text.dart';
 import '../protocol/g2_text_layout.dart';
 import 'selected_agent_transcript_session.dart';
 import 'voice_websocket_config.dart';
@@ -661,6 +662,14 @@ final class G2AgentHistoryState {
     detailPageIndex++;
     return true;
   }
+
+  G2TextSurface get textSurface => switch (mode) {
+    G2AgentHistoryMode.selector => G2TextSurface.selector,
+    G2AgentHistoryMode.detail || G2AgentHistoryMode.waiting
+        when detailTitleIsAgent =>
+      G2TextSurface.agentDetail,
+    _ => G2TextSurface.plain,
+  };
 
   String render() {
     final rendered = switch (mode) {

@@ -1,6 +1,7 @@
 enum TranscriptPreviewStatus {
   original,
   corrected,
+  translated,
   sending,
   sent,
   saved;
@@ -8,6 +9,7 @@ enum TranscriptPreviewStatus {
   String get label => switch (this) {
     original => 'Original',
     corrected => 'Corrected',
+    translated => 'Translated',
     sending => 'Sending',
     sent => 'Sent',
     saved => 'Saved',

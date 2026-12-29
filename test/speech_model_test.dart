@@ -26,6 +26,8 @@ void main() {
       speechModelForId('cohere-transcribe-2-nano'),
       same(cohereTranscribe2NanoModel),
     );
+    expect(speechModelForId('sense-voice-small'), same(senseVoiceSmallModel));
+    expect(speechModelForId('sensevoice'), same(senseVoiceSmallModel));
   });
 
   test('Nano uses the pinned Android arm64 decoder and explicit CPU', () {
@@ -37,6 +39,14 @@ void main() {
     const candidates = ['nnapi', 'cpu'];
     expect(nano.providersFor(candidates), ['cpu']);
     expect(parakeet06bModel.providersFor(candidates), candidates);
+  });
+
+  test('SenseVoice Small uses explicit CPU and stays selectable', () {
+    const sv = senseVoiceSmallModel;
+    expect(availableSpeechModels, contains(sv));
+    expect(sv.supportsAbi(Abi.androidArm64), isTrue);
+    const candidates = ['nnapi', 'cpu'];
+    expect(sv.providersFor(candidates), ['cpu']);
   });
 
   test('rejects an unknown persisted model id', () {

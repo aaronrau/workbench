@@ -51,6 +51,8 @@ service-account.json
 service-account.*.json
 !service-account.example.json
 !service-account.*.example.json
+# Even Enterprise device licenses
+*.licenses.json
 
 # Local device evidence and diagnostic output
 kill-events.json*

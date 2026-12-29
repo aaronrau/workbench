@@ -485,18 +485,38 @@ void main() {
   });
 
   test('speech that was never a correction candidate cannot route', () {
-    expect(
-      finalTranscriptCanRoute(
-        const FinalTranscriptDelivery(
-          segmentId: 'segment-1',
-          rawTranscript: 'pull the ladies changes',
-          transcript: 'pull the ladies changes',
-          isCorrected: false,
-          correctionOutcome: TranscriptCorrectionOutcome.ineligible,
-          correctionFailureReason: 'no_wake_word',
+    for (final reason in <String>[
+      'no_wake_word',
+      'wake_no_match',
+      'agent_disconnected',
+      'empty_transcript',
+    ]) {
+      expect(
+        finalTranscriptCanRoute(
+          FinalTranscriptDelivery(
+            segmentId: 'segment-1',
+            rawTranscript: 'Hey everyone, pull the ladies changes',
+            transcript: 'Hey everyone, pull the ladies changes',
+            isCorrected: false,
+            correctionOutcome: correctionOutcomeForSkipReason(reason),
+            correctionFailureReason: reason,
+          ),
         ),
+        isFalse,
+        reason: '$reason must default cleanly to saved without routing',
+      );
+    }
+  });
+
+  test('queued transcript tap saves when routing target is disconnected', () {
+    expect(
+      resolveQueuedTranscriptTapAction(
+        gestureType: 0,
+        memoActive: false,
+        queuedTranscript: 'Hey Flux, run the checks.',
+        canRoute: false,
       ),
-      isFalse,
+      QueuedTranscriptTapAction.save,
     );
   });
 

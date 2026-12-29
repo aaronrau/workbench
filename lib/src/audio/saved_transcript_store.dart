@@ -19,6 +19,7 @@ final class SavedTranscriptStore {
   Iterable<SharedTranscript>? _shared;
   List<SharedTranscript>? _merged;
   final Map<String, String> _corrections = {};
+  final Map<String, String> _conversationCorrections = {};
 
   Future<void> refresh(Iterable<SharedTranscript> shared) async {
     final support = await _supportDirectory();
@@ -118,12 +119,56 @@ final class SavedTranscriptStore {
     _merged = null;
   }
 
+  String? correctionForConversationTurn(SharedConversationTurn turn) =>
+      _conversationCorrections[_conversationTurnCorrectionKey(turn)];
+
+  Future<void> refreshConversationCorrections(
+    Iterable<SharedConversationTurn> turns,
+  ) async {
+    final support = await _supportDirectory();
+    final root = '${support.path}/workbench/audio';
+    final visibleKeys = turns.map(_conversationTurnCorrectionKey).toSet();
+    _conversationCorrections.removeWhere(
+      (key, _) => !visibleKeys.contains(key),
+    );
+    for (final key in visibleKeys) {
+      if (_conversationCorrections.containsKey(key)) continue;
+      final corrected = await _readText(_conversationCorrectionFile(root, key));
+      if (corrected != null) {
+        _conversationCorrections.putIfAbsent(key, () => corrected);
+      }
+    }
+  }
+
+  Future<void> saveConversationTurnCorrection(
+    SharedConversationTurn turn,
+    String text,
+  ) async {
+    final support = await _supportDirectory();
+    final key = _conversationTurnCorrectionKey(turn);
+    final file = _conversationCorrectionFile(
+      '${support.path}/workbench/audio',
+      key,
+    );
+    await file.parent.create(recursive: true);
+    final partial = File('${file.path}.part');
+    await partial.writeAsString('$text\n', flush: true);
+    await partial.rename(file.path);
+    _conversationCorrections[key] = text;
+  }
+
   static File _correctionFile(String root, String key) =>
       File('$root/history-corrections/$key.corrected.txt');
+
+  static File _conversationCorrectionFile(String root, String key) =>
+      File('$root/history-corrections/conv-$key.corrected.txt');
 
   static String _correctionKey(SharedTranscript transcript) => sha256
       .convert(utf8.encode('${transcript.id}\u0000${transcript.originalText}'))
       .toString();
+
+  static String _conversationTurnCorrectionKey(SharedConversationTurn turn) =>
+      sha256.convert(utf8.encode('${turn.id}\u0000${turn.text}')).toString();
 
   static Future<String?> _readText(File file) async {
     try {

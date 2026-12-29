@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import '../startup/startup_state.dart';
 import 'capture_journal.dart';
 import 'continuous_transcript_store.dart';
+import 'gemma_correction_client.dart';
 import 'gemma_model.dart';
 import 'inference_capabilities.dart';
 import 'lc3_decoder.dart';
@@ -25,6 +26,8 @@ import 'transcript_turn_assembler.dart';
 import 'transcription_worker.dart';
 import 'transcription_progress.dart';
 import 'vad_worker.dart';
+import 'voice_memo_models.dart';
+import 'voice_memo_service.dart';
 
 typedef AudioPipelineLog =
     void Function(String source, String message, {bool isError});
@@ -33,6 +36,7 @@ typedef TranscriptHandler =
 typedef FinalTranscriptHandler =
     Future<void> Function(FinalTranscriptDelivery delivery);
 typedef CorrectionTermsProvider = Iterable<String> Function();
+typedef HasConnectedAgentProvider = bool Function();
 typedef ExplicitCorrectionEligibilityProvider = bool Function(String segmentId);
 typedef TranscriptCollectionEligibilityProvider =
     bool Function(String segmentId);
@@ -89,6 +93,8 @@ enum TranscriptCorrectionOutcome {
 TranscriptCorrectionOutcome correctionOutcomeForSkipReason(String reason) =>
     switch (reason) {
       'no_wake_word' ||
+      'wake_no_match' ||
+      'agent_disconnected' ||
       'empty_transcript' => TranscriptCorrectionOutcome.ineligible,
       _ => TranscriptCorrectionOutcome.unavailable,
     };
@@ -99,6 +105,7 @@ final class FinalTranscriptDelivery {
     required this.rawTranscript,
     required this.transcript,
     required this.isCorrected,
+    this.isTranslation = false,
     this.correctionOutcome = TranscriptCorrectionOutcome.ineligible,
     this.correctionFailureReason,
   });
@@ -107,6 +114,7 @@ final class FinalTranscriptDelivery {
   final String rawTranscript;
   final String transcript;
   final bool isCorrected;
+  final bool isTranslation;
   final TranscriptCorrectionOutcome correctionOutcome;
 
   /// The supervisor reason behind an uncorrected delivery, for logging only.
@@ -159,6 +167,8 @@ final class AudioPipelineCoordinator {
     this.onMossDiarizationReady,
     this.onVadSpeechEvent,
     this.correctionTermsProvider,
+    this.hasConnectedAgentProvider,
+    this.targetConnectedProvider,
     this.explicitCorrectionEligibilityProvider,
     this.transcriptCollectionEligibilityProvider,
     this.onCollectedTranscript,
@@ -196,6 +206,8 @@ final class AudioPipelineCoordinator {
   final FutureOr<void> Function(String metadataPath)? onMossDiarizationReady;
   final VadSpeechEventSink? onVadSpeechEvent;
   final CorrectionTermsProvider? correctionTermsProvider;
+  final HasConnectedAgentProvider? hasConnectedAgentProvider;
+  final CorrectionTargetConnectedProvider? targetConnectedProvider;
   final ExplicitCorrectionEligibilityProvider?
   explicitCorrectionEligibilityProvider;
   final TranscriptCollectionEligibilityProvider?
@@ -1039,19 +1051,6 @@ final class AudioPipelineCoordinator {
     final correctionTerms =
         correctionTermsProvider?.call().toList(growable: false) ??
         const <String>[];
-    final correctionJob = TranscriptCorrectionJob(
-      segmentId: id,
-      rawPath: result.transcriptPath,
-      sttModel: result.model,
-      sttProvider: result.provider,
-      audioMs: result.audioMs,
-      sttDecodeMs: result.decodeMs,
-      sttTotalMs: result.totalMs,
-      queuedAt: result.queuedAt,
-      correctionTerms: correctionTerms,
-      routeWhenCorrected: true,
-      liveTranscript: routableText,
-    );
     if (routableText.isEmpty) {
       log(
         'Pipeline',
@@ -1059,7 +1058,19 @@ final class AudioPipelineCoordinator {
             'reason=overlap_only',
       );
       await TranscriptCorrectionSupervisor.persistSkipped(
-        correctionJob,
+        TranscriptCorrectionJob(
+          segmentId: id,
+          rawPath: result.transcriptPath,
+          sttModel: result.model,
+          sttProvider: result.provider,
+          audioMs: result.audioMs,
+          sttDecodeMs: result.decodeMs,
+          sttTotalMs: result.totalMs,
+          queuedAt: result.queuedAt,
+          correctionTerms: correctionTerms,
+          routeWhenCorrected: true,
+          liveTranscript: routableText,
+        ),
         reason: 'overlap_only',
       );
       startup = StartupSnapshot(
@@ -1080,31 +1091,80 @@ final class AudioPipelineCoordinator {
       routableText,
       explicitlyTargeted: explicitlyTargeted,
     );
+    final translationSourceLanguage = !correctionEligible
+        ? resolveTranslationSourceLanguage(
+            routableText,
+            detectedLanguage: result.detectedLanguage,
+          )
+        : null;
+    final shouldTranslate = translationSourceLanguage != null;
+    String? skipReason;
+    var jobTerms = correctionTerms;
+    if (shouldTranslate) {
+      jobTerms = const <String>[];
+    } else if (!correctionEligible) {
+      skipReason = 'no_wake_word';
+    } else if (!explicitlyTargeted) {
+      final wakeWindow = extractLeadingWakeWindow(routableText);
+      if (wakeWindow == null) {
+        skipReason = 'wake_no_match';
+      } else {
+        final hasConnectedAgent = hasConnectedAgentProvider?.call() ?? true;
+        final hasMemoWake =
+            !usesMoss && MemoInvocation.hasWakeEvidence(wakeWindow);
+        if (!hasConnectedAgent && !hasMemoWake) {
+          skipReason = 'agent_disconnected';
+        } else if (!hasConnectedAgent && hasMemoWake) {
+          jobTerms = const <String>[VoiceMemoService.wakePhrase];
+        }
+      }
+    }
+    final correctionJob = TranscriptCorrectionJob(
+      segmentId: id,
+      rawPath: result.transcriptPath,
+      sttModel: result.model,
+      sttProvider: result.provider,
+      audioMs: result.audioMs,
+      sttDecodeMs: result.decodeMs,
+      sttTotalMs: result.totalMs,
+      queuedAt: result.queuedAt,
+      correctionTerms: jobTerms,
+      routeWhenCorrected: !shouldTranslate,
+      requireWakeMatch: !explicitlyTargeted && !shouldTranslate,
+      task: shouldTranslate
+          ? GemmaTextTask.translateToEn
+          : GemmaTextTask.transcriptCorrection,
+      sourceLanguage: translationSourceLanguage,
+      liveTranscript: routableText,
+    );
     if (correction != null) {
-      if (correctionEligible) {
+      if (skipReason == null) {
         log(
           'Pipeline',
-          '[WorkBench][VoiceRoute] state=awaiting_correction segment=$id '
-              'source=${explicitlyTargeted ? 'selected_agent' : 'wake_word'} '
-              'terms=${correctionTerms.length}',
+          shouldTranslate
+              ? '[WorkBench][VoiceRoute] state=awaiting_translation '
+                    'segment=$id source_lang=$translationSourceLanguage'
+              : '[WorkBench][VoiceRoute] state=awaiting_correction '
+                    'segment=$id '
+                    'source=${explicitlyTargeted ? 'selected_agent' : 'wake_word'} '
+                    'terms=${jobTerms.length}',
         );
         await correction.queue(correctionJob, prioritize: explicitlyTargeted);
       } else {
         log(
           'Pipeline',
           '[WorkBench][VoiceRoute] state=correction_skipped segment=$id '
-              'reason=no_wake_word',
+              'reason=$skipReason',
         );
         await correction.skipIneligible(
           correctionJob,
           routableText,
-          reason: 'no_wake_word',
+          reason: skipReason,
         );
       }
     } else {
-      final reason = correctionEligible
-          ? (usesMoss ? 'disabled' : 'correction_unavailable')
-          : 'no_wake_word';
+      final reason =
+          skipReason ?? (usesMoss ? 'disabled' : 'correction_unavailable');
       await TranscriptCorrectionSupervisor.persistSkipped(
         correctionJob,
         reason: reason,
@@ -1123,7 +1183,9 @@ final class AudioPipelineCoordinator {
             rawTranscript: routableText,
             transcript: routableText,
             isCorrected: false,
-            correctionOutcome: correctionOutcomeForSkipReason(reason),
+            correctionOutcome: shouldTranslate
+                ? TranscriptCorrectionOutcome.ineligible
+                : correctionOutcomeForSkipReason(reason),
             correctionFailureReason: reason,
           ),
         );
@@ -1203,6 +1265,44 @@ final class AudioPipelineCoordinator {
             'segment=${result.segmentId} provider=${result.provider}',
       );
       unawaited(_deleteCorrectionPreviewArtifacts(result.correctedPath));
+    } else if (result.isTranslation) {
+      lastCorrectedTranscript = result.correctedText;
+      lastCorrectedTranscriptPath = result.correctedPath;
+      updateTranscriptDelivery(
+        result.segmentId,
+        result.correctedText,
+        TranscriptPreviewStatus.translated,
+      );
+      unawaited(
+        _exportSharedFiles(
+          <String>[result.correctedPath],
+          reason: 'correction',
+          segmentId: result.segmentId,
+        ),
+      );
+      final finalTranscriptHandler = onFinalTranscript;
+      if (finalTranscriptHandler != null) {
+        log(
+          'Pipeline',
+          '[WorkBench][VoiceRoute] state=translation_ready '
+              'segment=${result.segmentId} provider=${result.provider} '
+              'source_lang=${result.sourceLanguage ?? 'cjk'}',
+        );
+        unawaited(
+          _publishFinalTranscript(
+            finalTranscriptHandler,
+            FinalTranscriptDelivery(
+              segmentId: result.segmentId,
+              rawTranscript: result.originalText,
+              transcript: result.correctedText,
+              isCorrected: true,
+              isTranslation: true,
+              correctionOutcome: TranscriptCorrectionOutcome.ineligible,
+              correctionFailureReason: 'translated_speech',
+            ),
+          ),
+        );
+      }
     } else if (result.routeWhenCorrected) {
       lastCorrectedTranscript = result.correctedText;
       lastCorrectedTranscriptPath = result.correctedPath;
@@ -1277,7 +1377,7 @@ final class AudioPipelineCoordinator {
       unawaited(_deleteCorrectionPreviewArtifacts(job.rawPath));
       return;
     }
-    if (!job.routeWhenCorrected) {
+    if (!job.routeWhenCorrected && !job.isTranslation) {
       log(
         'Pipeline',
         '[WorkBench][VoiceRoute] state=suppressed '
@@ -1302,7 +1402,9 @@ final class AudioPipelineCoordinator {
           rawTranscript: transcript,
           transcript: transcript,
           isCorrected: false,
-          correctionOutcome: correctionOutcomeForSkipReason(reason),
+          correctionOutcome: job.isTranslation
+              ? TranscriptCorrectionOutcome.ineligible
+              : correctionOutcomeForSkipReason(reason),
           correctionFailureReason: reason,
         ),
       ),
@@ -1518,6 +1620,7 @@ final class AudioPipelineCoordinator {
         speechPath: path,
         configStore: _correctionConfigStore,
         modelStore: _gemmaModelStore,
+        targetConnectedProvider: targetConnectedProvider,
         onCorrected: _onCorrectedTranscript,
         onUncorrected: _onUncorrectedTranscript,
         onStatus: _correctionStatus,
@@ -1769,6 +1872,8 @@ final class AudioPipelineCoordinator {
     required String rawTranscript,
     required String transcript,
     required bool isCorrected,
+    bool routeToAgent = true,
+    String? skipReason,
     TranscriptCorrectionPreviewResult? previewResult,
   }) async {
     final normalizedRaw = rawTranscript.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -1858,11 +1963,15 @@ final class AudioPipelineCoordinator {
           transcript: normalizedTranscript,
           isCorrected: isCorrected,
           // The user already chose this agent on the glasses, so a preserved
-          // raw submission is a deliberate send, not an ineligible transcript.
-          correctionOutcome: isCorrected
+          // raw submission is a deliberate send unless explicitly saved offline.
+          correctionOutcome: !routeToAgent
+              ? TranscriptCorrectionOutcome.ineligible
+              : isCorrected
               ? TranscriptCorrectionOutcome.corrected
               : TranscriptCorrectionOutcome.unavailable,
-          correctionFailureReason: isCorrected ? null : 'preview_preserved_raw',
+          correctionFailureReason: !routeToAgent
+              ? (skipReason ?? 'agent_disconnected')
+              : (isCorrected ? null : 'preview_preserved_raw'),
         ),
       );
     }

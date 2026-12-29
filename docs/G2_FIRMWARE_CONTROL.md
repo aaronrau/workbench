@@ -1,6 +1,41 @@
 # How much of the Even G2 can Work Bench control?
 
-Research reviewed 2026-12-12 against Work Bench `f6e1812`.
+Stock firmware checked 2026-12-12. Enterprise source reviewed 2026-12-14.
+
+## Direct connection and firmware checks
+
+Work Bench uses its own phone-to-glasses Bluetooth connection. The Even app
+can stay closed. If it already owns the link, closing it can make the G2
+discoverable again. Neither phone client can reserve the glasses permanently.
+
+The [Enterprise SDK source][native] helped improve discovery, audio handling
+and version checks. [Attribution and changes](../third_party/even_devices/README.md)
+list the adapted routines. Work Bench uses its existing Bluetooth client,
+without the Enterprise runtime. Even's [licensed connection flow][connect]
+requires a [device and app license][licenses]. That separate flow does not
+grant control of firmware startup, the native Menu or another app's connection.
+
+After connecting, check **Tools → Diagnostics**. The G2 reports both versions
+in its normal settings reply. Work Bench accepts a matching reply from this
+session with a valid checksum and two numeric versions. It reports each side
+separately when they differ. These values describe the installed firmware.
+They do not say which update Even currently offers.
+
+### Inspect a firmware file offline
+
+Run the following on the computer with a complete G2 EVENOTA file from Even.
+The two optional version arguments are the current left and right versions.
+
+```sh
+dart run tool/check_g2_firmware.dart '<package.evenota>' 2.5.0.14 2.5.0.14
+```
+
+The tool checks the G2 model tag, table boundaries, component headers and
+checksums, and prints a SHA-256 digest. Compare it with a trusted release
+digest if one is available. A checksum cannot prove publisher identity or
+device compatibility. The tool makes no Bluetooth connection and never flashes
+firmware. Even's [official update API][ota] requires the complete package and
+target version, then checks both lenses again after reconnecting.
 
 ## Stock firmware check
 
@@ -116,6 +151,9 @@ evenRealities-openCFW `ccef3c7a46` and evenRealities-webflasher `946d619ddd`.
 [context]: https://hub.evenrealities.com/docs/build/contextual-menu
 [shortcut]: https://support.evenrealities.com/hc/en-us/articles/17948162341391-Gesture-Customization
 [enterprise]: https://hub.evenrealities.com/docs/enterprise
+[native]: https://github.com/even-realities/enterprise_sdk/tree/0.1.0-beta.17
+[licenses]: https://hub.evenrealities.com/docs/enterprise/licenses
+[connect]: https://hub.evenrealities.com/docs/enterprise/connect
 [pages]: https://hub.evenrealities.com/docs/enterprise/evenhub
 [ota]: https://hub.evenrealities.com/docs/enterprise/ota
 [faceclaw]: https://faceclaw.org/

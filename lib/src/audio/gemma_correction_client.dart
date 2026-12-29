@@ -4,7 +4,9 @@ import 'package:flutter/services.dart';
 
 enum GemmaTextTask {
   transcriptCorrection('transcript_correction'),
-  memoRevision('memo_revision');
+  wakeMatch('wake_match'),
+  memoRevision('memo_revision'),
+  translateToEn('translate_to_en');
 
   const GemmaTextTask(this.wireName);
 

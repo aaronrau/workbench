@@ -6,6 +6,7 @@ import 'dart:io';
 import 'gemma_correction_client.dart';
 import 'gemma_model.dart';
 import 'transcript_correction_config.dart';
+import 'voice_memo_models.dart';
 
 typedef CorrectionStatusSink = void Function(String message, {bool isError});
 typedef CorrectedTranscriptSink =
@@ -16,11 +17,166 @@ typedef UncorrectedTranscriptSink =
       String transcript,
       String reason,
     );
+typedef CorrectionTargetConnectedProvider = bool Function(String target);
+
+const int wakeMatchTrailingWordCount = 4;
+
+final RegExp _wakeWordTokenPattern = RegExp(
+  r"[A-Za-z0-9_]+(?:'[A-Za-z0-9_]+)*",
+);
+
+final RegExp _japaneseKanaPattern = RegExp(r'[\u3040-\u309F\u30A0-\u30FF]');
+final RegExp _cjkHanPattern = RegExp(r'[\u3400-\u4DBF\u4E00-\u9FFF]');
+
+const Set<String> _translatableSourceLanguages = <String>{'zh', 'ja', 'yue'};
+
+String? normalizeDetectedLanguage(String? raw) {
+  if (raw == null) {
+    return null;
+  }
+  final cleaned = raw
+      .trim()
+      .replaceAll('<|', '')
+      .replaceAll('|>', '')
+      .trim()
+      .toLowerCase();
+  if (cleaned.isEmpty || cleaned == 'nospeech' || cleaned == 'auto') {
+    return null;
+  }
+  return cleaned;
+}
+
+String? detectCjkScriptLanguage(String transcript) {
+  if (_japaneseKanaPattern.hasMatch(transcript)) {
+    return 'ja';
+  }
+  if (_cjkHanPattern.hasMatch(transcript)) {
+    return 'zh';
+  }
+  return null;
+}
+
+String? resolveTranslationSourceLanguage(
+  String transcript, {
+  String? detectedLanguage,
+}) {
+  final normalized = normalizeDetectedLanguage(detectedLanguage);
+  if (normalized != null && _translatableSourceLanguages.contains(normalized)) {
+    return normalized;
+  }
+  return detectCjkScriptLanguage(transcript);
+}
+
+bool needsEnglishTranslation(String transcript, {String? detectedLanguage}) =>
+    resolveTranslationSourceLanguage(
+      transcript,
+      detectedLanguage: detectedLanguage,
+    ) !=
+    null;
 
 bool transcriptBeginsWithWakeWord(String transcript) => RegExp(
   r'^\s*hey(?=$|[^A-Za-z0-9_])',
   caseSensitive: false,
 ).hasMatch(transcript);
+
+/// Returns the substring from the start of [transcript] through its
+/// [maxWords]-th word, or all of [transcript] when it contains at most
+/// [maxWords] words.
+String leadingWordsPrefix(
+  String transcript, {
+  int maxWords = wakeMatchTrailingWordCount + 1,
+}) {
+  if (maxWords <= 0 || transcript.isEmpty) {
+    return '';
+  }
+  final matches = _wakeWordTokenPattern
+      .allMatches(transcript)
+      .take(maxWords + 1)
+      .toList(growable: false);
+  if (matches.isEmpty) {
+    return '';
+  }
+  if (matches.length <= maxWords) {
+    return transcript;
+  }
+  return transcript.substring(0, matches[maxWords - 1].end);
+}
+
+/// Returns the leading `"hey"` plus up to [trailingWords] following words, or
+/// `null` when [transcript] does not start with the complete word `"hey"` or
+/// contains no words after it.
+String? extractLeadingWakeWindow(
+  String transcript, {
+  int trailingWords = wakeMatchTrailingWordCount,
+}) {
+  if (!transcriptBeginsWithWakeWord(transcript)) {
+    return null;
+  }
+  final maxWords = trailingWords + 1;
+  final matches = _wakeWordTokenPattern
+      .allMatches(transcript)
+      .take(maxWords + 1)
+      .toList(growable: false);
+  if (matches.length < 2 || matches.first.group(0)!.toLowerCase() != 'hey') {
+    return null;
+  }
+  final end = matches.length <= maxWords
+      ? transcript.length
+      : matches[maxWords - 1].end;
+  return transcript
+      .substring(matches.first.start, end)
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim();
+}
+
+/// Returns the canonical command term when [wakeWindow] directly invokes it
+/// immediately after `"Hey"`, allowing clean transcripts to bypass the
+/// lightweight wake-match Gemma pass.
+String? exactDirectWakeTerm(
+  String wakeWindow,
+  Iterable<String> correctionTerms,
+) {
+  final terms = _normalizedCorrectionTerms(correctionTerms)
+    ..sort((left, right) => right.length.compareTo(left.length));
+  for (final term in terms) {
+    if (term.toLowerCase() == 'hey memo') {
+      if (MemoInvocation.parse(wakeWindow) != null) {
+        return term;
+      }
+      continue;
+    }
+    final pattern = transcriptBeginsWithWakeWord(term)
+        ? RegExp(
+            '^\\s*${RegExp.escape(term)}(?=\$|[^A-Za-z0-9_])',
+            caseSensitive: false,
+          )
+        : RegExp(
+            '^\\s*hey[\\s,.;:!?-]+${RegExp.escape(term)}(?=\$|[^A-Za-z0-9_])',
+            caseSensitive: false,
+          );
+    if (pattern.hasMatch(wakeWindow)) {
+      return term;
+    }
+  }
+  return null;
+}
+
+List<String> _normalizedCorrectionTerms(Iterable<String> correctionTerms) {
+  final terms = <String>[];
+  final seen = <String>{};
+  for (final value in correctionTerms) {
+    final term = value.trim();
+    final key = term.toLowerCase();
+    if (term.isEmpty || term.length > 64 || !seen.add(key)) {
+      continue;
+    }
+    terms.add(term);
+    if (terms.length == 32) {
+      break;
+    }
+  }
+  return terms;
+}
 
 bool isLiveTranscriptCorrectionEligible(
   String transcript, {
@@ -61,6 +217,9 @@ final class TranscriptCorrectionJob {
     this.correctionTerms = const <String>[],
     this.routeWhenCorrected = false,
     this.explicitlyRequested = false,
+    this.requireWakeMatch = false,
+    this.task = GemmaTextTask.transcriptCorrection,
+    this.sourceLanguage,
     this.liveTranscript,
     this.attempts = 0,
     this.nextAttemptAt,
@@ -78,6 +237,14 @@ final class TranscriptCorrectionJob {
   final bool routeWhenCorrected;
   // An explicit request can run with automatic correction disabled.
   final bool explicitlyRequested;
+  // When true, live "hey ..." speech first verifies that "hey" + 4 words
+  // matches a configured command name and that its target is connected before
+  // running full-conversation Gemma correction.
+  final bool requireWakeMatch;
+  final GemmaTextTask task;
+  final String? sourceLanguage;
+
+  bool get isTranslation => task == GemmaTextTask.translateToEn;
 
   /// Optional live-process input after rollover overlap removal. It is never
   /// written to the pending ledger; restored jobs remain read-only and do not
@@ -101,6 +268,9 @@ final class TranscriptCorrectionJob {
     correctionTerms: correctionTerms,
     routeWhenCorrected: routeWhenCorrected,
     explicitlyRequested: explicitlyRequested,
+    requireWakeMatch: requireWakeMatch,
+    task: task,
+    sourceLanguage: sourceLanguage,
     liveTranscript: liveTranscript,
     attempts: attempts + (incrementAttempt ? 1 : 0),
     nextAttemptAt: DateTime.now().toUtc().add(delay),
@@ -163,6 +333,8 @@ final class CorrectedTranscriptResult {
     required this.prefillTokensPerSecond,
     required this.decodeTokensPerSecond,
     required this.routeWhenCorrected,
+    this.isTranslation = false,
+    this.sourceLanguage,
   });
 
   final String segmentId;
@@ -179,6 +351,8 @@ final class CorrectedTranscriptResult {
   final double prefillTokensPerSecond;
   final double decodeTokensPerSecond;
   final bool routeWhenCorrected;
+  final bool isTranslation;
+  final String? sourceLanguage;
 }
 
 final class TranscriptCorrectionSupervisor {
@@ -200,6 +374,7 @@ final class TranscriptCorrectionSupervisor {
     required this.onCorrected,
     required this.onUncorrected,
     required this.onStatus,
+    this.targetConnectedProvider,
     GemmaCorrectionClient? client,
     this.transientRetryDelayOverride,
     this.transientServiceOutageOverride,
@@ -211,6 +386,7 @@ final class TranscriptCorrectionSupervisor {
   final CorrectedTranscriptSink onCorrected;
   final UncorrectedTranscriptSink onUncorrected;
   final CorrectionStatusSink onStatus;
+  final CorrectionTargetConnectedProvider? targetConnectedProvider;
   final GemmaCorrectionClient _client;
   final Duration? transientRetryDelayOverride;
   final Duration? transientServiceOutageOverride;
@@ -489,6 +665,56 @@ final class TranscriptCorrectionSupervisor {
       return;
     }
 
+    String? wakeWindow;
+    String? directWakeTerm;
+    if (job.requireWakeMatch) {
+      wakeWindow = extractLeadingWakeWindow(rawText);
+      if (wakeWindow == null ||
+          _normalizedCorrectionTerms(job.correctionTerms).isEmpty) {
+        await _finishWithoutCorrection(
+          job,
+          rawText: rawText,
+          stateName: 'skipped_wake_no_match',
+          reason: 'wake_no_match',
+        );
+        return;
+      }
+      directWakeTerm = exactDirectWakeTerm(wakeWindow, job.correctionTerms);
+      if (directWakeTerm != null &&
+          !(targetConnectedProvider?.call(directWakeTerm) ?? true)) {
+        await _finishWithoutCorrection(
+          job,
+          rawText: rawText,
+          stateName: 'skipped_agent_disconnected',
+          reason: 'agent_disconnected',
+        );
+        return;
+      }
+      if (directWakeTerm == null) {
+        final hasAnyConnectedTarget =
+            _normalizedCorrectionTerms(job.correctionTerms).any((term) {
+              if (term.toLowerCase() == 'hey memo') {
+                return MemoInvocation.hasWakeEvidence(wakeWindow!);
+              }
+              return targetConnectedProvider?.call(term) ?? true;
+            });
+        if (!hasAnyConnectedTarget) {
+          await _finishWithoutCorrection(
+            job,
+            rawText: rawText,
+            stateName: 'skipped_agent_disconnected',
+            reason: 'agent_disconnected',
+          );
+          return;
+        }
+      }
+    }
+
+    if (job.isTranslation) {
+      await _processTranslation(job, rawText);
+      return;
+    }
+
     onStatus(
       '[WorkBench][Correction] state=preparing segment=${job.segmentId} '
       'stage=config_reload pending=${_pending.length}',
@@ -518,6 +744,84 @@ final class TranscriptCorrectionSupervisor {
         isError: true,
       );
       return;
+    }
+
+    var wakeCheckMs = 0;
+    if (job.requireWakeMatch && directWakeTerm == null) {
+      final wakeInstructions = buildWakeMatchInstructions(job.correctionTerms);
+      if (!promptFitsContextBudget(
+        instructions: wakeInstructions,
+        transcript: wakeWindow!,
+      )) {
+        await _finishWithoutCorrection(
+          job,
+          rawText: rawText,
+          stateName: 'skipped_oversize_prompt',
+          reason: 'prompt_too_long',
+          detail:
+              'instruction_chars=${wakeInstructions.length} '
+              'transcript_chars=${wakeWindow.length}',
+          isError: true,
+        );
+        return;
+      }
+      state = 'processing';
+      onStatus(
+        '[WorkBench][Correction] state=wake_checking segment=${job.segmentId} '
+        'model=${config.modelId} provider=gpu attempt=${job.attempts + 1}',
+      );
+      late final GemmaCorrectionResult wakeResult;
+      try {
+        wakeResult = await _client.correct(
+          GemmaCorrectionRequest(
+            modelPath: modelPath,
+            modelId: config.modelId,
+            instructions: wakeInstructions,
+            transcript: wakeWindow,
+            timeoutMs: config.timeoutMs,
+            task: GemmaTextTask.wakeMatch,
+          ),
+        );
+      } on Object catch (error) {
+        await _retry(job, rawText, error);
+        return;
+      }
+      if (_disposed) {
+        return;
+      }
+      wakeCheckMs = wakeResult.totalMs;
+      activeProvider = wakeResult.provider;
+      final matchedTerm = parseWakeMatchResult(
+        wakeResult.correctedText,
+        job.correctionTerms,
+        rawWindow: wakeWindow,
+      );
+      onStatus(
+        '[WorkBench][Correction] state=wake_checked segment=${job.segmentId} '
+        'model=${config.modelId} provider=${wakeResult.provider} '
+        'matched=${matchedTerm != null} inference_ms=${wakeResult.inferenceMs} '
+        'total_ms=${wakeResult.totalMs}',
+      );
+      if (matchedTerm == null) {
+        state = 'ready';
+        await _finishWithoutCorrection(
+          job,
+          rawText: rawText,
+          stateName: 'skipped_wake_no_match',
+          reason: 'wake_no_match',
+        );
+        return;
+      }
+      if (!(targetConnectedProvider?.call(matchedTerm) ?? true)) {
+        state = 'ready';
+        await _finishWithoutCorrection(
+          job,
+          rawText: rawText,
+          stateName: 'skipped_agent_disconnected',
+          reason: 'agent_disconnected',
+        );
+        return;
+      }
     }
 
     final queueMs = DateTime.now()
@@ -589,6 +893,7 @@ final class TranscriptCorrectionSupervisor {
           'runtime': 'litertlm-0.14.0',
           'provider': result.provider,
           'queueMs': queueMs,
+          if (wakeCheckMs > 0) 'wakeCheckMs': wakeCheckMs,
           'engineLoadMs': result.engineLoadMs,
           'inferenceMs': result.inferenceMs,
           'totalMs': result.totalMs,
@@ -748,6 +1053,10 @@ final class TranscriptCorrectionSupervisor {
             queuedAt: job.queuedAt,
             correctionTerms: job.correctionTerms,
             routeWhenCorrected: job.routeWhenCorrected,
+            explicitlyRequested: job.explicitlyRequested,
+            requireWakeMatch: job.requireWakeMatch,
+            task: job.task,
+            sourceLanguage: job.sourceLanguage,
             liveTranscript: job.liveTranscript,
             attempts: attempts,
             nextAttemptAt: job.nextAttemptAt,
@@ -905,40 +1214,256 @@ final class TranscriptCorrectionSupervisor {
     return corrected;
   }
 
+  Future<void> _processTranslation(
+    TranscriptCorrectionJob job,
+    String rawText,
+  ) async {
+    final config = configStore.config;
+    if (!config.enabled && !job.explicitlyRequested) {
+      await _finishWithoutCorrection(
+        job,
+        rawText: rawText,
+        stateName: 'disabled',
+        reason: 'correction_disabled',
+      );
+      return;
+    }
+    final modelPath = await modelStore.installedModelPath();
+    if (modelPath == null) {
+      await _finishWithoutCorrection(
+        job,
+        rawText: rawText,
+        stateName: 'skipped_model_missing',
+        reason: 'model_missing',
+        isError: true,
+      );
+      return;
+    }
+    final queueMs = DateTime.now()
+        .toUtc()
+        .difference(job.queuedAt)
+        .inMilliseconds;
+    final instructions = buildTranslationInstructions(
+      sourceLanguage: job.sourceLanguage,
+    );
+    if (!promptFitsContextBudget(
+      instructions: instructions,
+      transcript: rawText,
+    )) {
+      await _finishWithoutCorrection(
+        job,
+        rawText: rawText,
+        stateName: 'skipped_oversize_prompt',
+        reason: 'prompt_too_long',
+        detail:
+            'instruction_chars=${instructions.length} '
+            'transcript_chars=${rawText.length}',
+        isError: true,
+      );
+      return;
+    }
+    final sourceLanguage = job.sourceLanguage ?? 'cjk';
+    state = 'processing';
+    onStatus(
+      '[WorkBench][Correction] state=processing segment=${job.segmentId} '
+      'task=${GemmaTextTask.translateToEn.wireName} '
+      'source_lang=$sourceLanguage model=${config.modelId} provider=gpu '
+      'queue_ms=$queueMs attempt=${job.attempts + 1}',
+    );
+    try {
+      final result = await _client.correct(
+        GemmaCorrectionRequest(
+          modelPath: modelPath,
+          modelId: config.modelId,
+          instructions: instructions,
+          transcript: rawText,
+          timeoutMs: config.timeoutMs,
+          task: GemmaTextTask.translateToEn,
+        ),
+      );
+      if (_disposed) {
+        return;
+      }
+      final translated = validateTranslatedTranscript(
+        original: rawText,
+        candidate: result.correctedText,
+      );
+      final correctedPath = _correctedPathForRaw(job.rawPath);
+      await _atomicWriteText(correctedPath, translated);
+      final pipelineTotalMs = DateTime.now()
+          .toUtc()
+          .difference(job.queuedAt)
+          .inMilliseconds;
+      final metadataPath = _metadataPathForRaw(job.rawPath);
+      await _atomicWriteJson(metadataPath, <String, Object>{
+        'version': 1,
+        'segment': job.segmentId,
+        'task': GemmaTextTask.translateToEn.wireName,
+        'sourceLanguage': sourceLanguage,
+        'stt': <String, Object>{
+          'model': job.sttModel,
+          'provider': job.sttProvider,
+          'audioMs': job.audioMs,
+          'decodeMs': job.sttDecodeMs,
+          'totalMs': job.sttTotalMs,
+        },
+        'correction': <String, Object>{
+          'model': config.modelId,
+          'runtime': 'litertlm-0.14.0',
+          'provider': result.provider,
+          'queueMs': queueMs,
+          'engineLoadMs': result.engineLoadMs,
+          'inferenceMs': result.inferenceMs,
+          'totalMs': result.totalMs,
+          'timeToFirstTokenMs': result.timeToFirstTokenMs,
+          'prefillTokensPerSecond': result.prefillTokensPerSecond,
+          'decodeTokensPerSecond': result.decodeTokensPerSecond,
+        },
+        'pipelineTotalMs': pipelineTotalMs,
+        'completedAt': DateTime.now().toUtc().toIso8601String(),
+      });
+      _pending.remove(job.segmentId);
+      _transientFailureCounts.remove(job.segmentId);
+      _transientFailureSince.remove(job.segmentId);
+      await _persistPending();
+      activeProvider = result.provider;
+      state = 'ready';
+      onStatus(
+        '[WorkBench][Correction] state=completed segment=${job.segmentId} '
+        'task=${GemmaTextTask.translateToEn.wireName} '
+        'source_lang=$sourceLanguage model=${config.modelId} '
+        'provider=${result.provider} queue_ms=$queueMs '
+        'engine_load_ms=${result.engineLoadMs} '
+        'inference_ms=${result.inferenceMs} correction_ms=${result.totalMs} '
+        'stt_decode_ms=${job.sttDecodeMs} stt_total_ms=${job.sttTotalMs} '
+        'pipeline_total_ms=$pipelineTotalMs '
+        'ttft_ms=${result.timeToFirstTokenMs} '
+        'prefill_tps=${result.prefillTokensPerSecond.toStringAsFixed(1)} '
+        'decode_tps=${result.decodeTokensPerSecond.toStringAsFixed(1)} '
+        'pending=${_pending.length}',
+      );
+      onCorrected(
+        CorrectedTranscriptResult(
+          segmentId: job.segmentId,
+          originalText: rawText,
+          correctedText: translated,
+          correctedPath: correctedPath,
+          provider: result.provider,
+          queueMs: queueMs,
+          engineLoadMs: result.engineLoadMs,
+          inferenceMs: result.inferenceMs,
+          correctionTotalMs: result.totalMs,
+          pipelineTotalMs: pipelineTotalMs,
+          timeToFirstTokenMs: result.timeToFirstTokenMs,
+          prefillTokensPerSecond: result.prefillTokensPerSecond,
+          decodeTokensPerSecond: result.decodeTokensPerSecond,
+          routeWhenCorrected: false,
+          isTranslation: true,
+          sourceLanguage: sourceLanguage,
+        ),
+      );
+    } on Object catch (error) {
+      await _retry(job, rawText, error);
+    }
+  }
+
+  static String buildTranslationInstructions({String? sourceLanguage}) {
+    final sourceLabel = switch (normalizeDetectedLanguage(sourceLanguage)) {
+      'ja' => 'spoken Japanese',
+      'yue' => 'spoken Cantonese',
+      'zh' => 'spoken Chinese',
+      _ => 'spoken Chinese or Japanese',
+    };
+    return 'Translate the $sourceLabel ASR transcript into natural, concise '
+        'English. Fix minor speech-recognition homophone slips when the '
+        'meaning is clear. Output only the English translation with no notes '
+        'or surrounding quotes.';
+  }
+
+  static String validateTranslatedTranscript({
+    required String original,
+    required String candidate,
+  }) {
+    var translated = candidate.trim();
+    if (translated.length >= 2 &&
+        ((translated.startsWith('"') && translated.endsWith('"')) ||
+            (translated.startsWith('“') && translated.endsWith('”')))) {
+      translated = translated.substring(1, translated.length - 1).trim();
+    }
+    if (translated.isEmpty) {
+      throw const FormatException('The translated transcript is empty.');
+    }
+    final maximumLength = original.length * 6 + 256;
+    if (translated.length > maximumLength) {
+      throw const FormatException(
+        'The translated transcript expanded beyond the safety limit.',
+      );
+    }
+    return translated;
+  }
+
+  static String buildWakeMatchInstructions(Iterable<String> correctionTerms) {
+    final terms = _normalizedCorrectionTerms(correctionTerms);
+    final acousticAliases = _acousticAliasesForTerms(terms);
+    final hasMemo = terms.any((term) => term.toLowerCase() == 'hey memo');
+    final memoRule = hasMemo
+        ? ' For "Hey Memo", require both "Hey" and a memo-like word (never '
+              'match a standalone "Hey" or ordinary prose).'
+        : '';
+    return 'Classify whether the opening words of an ASR transcript from smart '
+        'glasses invoke one of the known command names.\n'
+        'Known command names: ${jsonEncode(terms)}.\n'
+        'Known acoustic aliases: ${jsonEncode(acousticAliases)}.\n'
+        'Return ONLY the exact canonical name from the known list when the '
+        'opening after "Hey" addresses or phonetically mishears one of them '
+        '(allowing brief filler words).$memoRule Never match casual greetings '
+        'to other people or unrelated words. If none match, return exactly '
+        'NONE.';
+  }
+
+  static String? parseWakeMatchResult(
+    String candidate,
+    Iterable<String> correctionTerms, {
+    required String rawWindow,
+  }) {
+    final cleaned = candidate
+        .trim()
+        .replaceAll(RegExp(r'^[\s"`*]+|[\s"`*.,!?;:]+$'), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.isEmpty || cleaned.toLowerCase() == 'none') {
+      return null;
+    }
+    final cleanedLower = cleaned.toLowerCase();
+    final withoutLeadingHey = cleanedLower
+        .replaceFirst(RegExp(r'^hey[\s,.;:!?-]+'), '')
+        .trim();
+    final terms = _normalizedCorrectionTerms(correctionTerms);
+    for (final term in terms) {
+      final termLower = term.toLowerCase();
+      if (termLower == 'hey memo') {
+        if ((cleanedLower == 'hey memo' || cleanedLower == 'memo') &&
+            MemoInvocation.hasWakeEvidence(rawWindow)) {
+          return term;
+        }
+        continue;
+      }
+      if (cleanedLower == termLower || withoutLeadingHey == termLower) {
+        return term;
+      }
+    }
+    return null;
+  }
+
   static String buildCorrectionInstructions(
     String base,
     Iterable<String> correctionTerms,
   ) {
-    final terms = <String>[];
-    final seen = <String>{};
-    for (final value in correctionTerms) {
-      final term = value.trim();
-      final key = term.toLowerCase();
-      if (term.isEmpty || term.length > 64 || !seen.add(key)) {
-        continue;
-      }
-      terms.add(term);
-      if (terms.length == 32) {
-        break;
-      }
-    }
+    final terms = _normalizedCorrectionTerms(correctionTerms);
     if (terms.isEmpty) {
       return base;
     }
-    final acousticAliases = <String, List<String>>{};
-    const knownAliases = <String, List<String>>{
-      'flux': <String>['plus', 'plux', 'flex', 'flax', 'fox'],
-      'brock': <String>['broke', 'block', 'broc'],
-      'pike': <String>['bike', 'pipe', 'pyke'],
-      'wolf': <String>['woolf', 'woof', 'wolfe'],
-      'hey memo': <String>['hey me mo', 'hey mimo'],
-    };
-    for (final term in terms) {
-      final aliases = knownAliases[term.toLowerCase()];
-      if (aliases != null) {
-        acousticAliases[term] = aliases;
-      }
-    }
+    final acousticAliases = _acousticAliasesForTerms(terms);
     final hasMemoInvocation = terms.any(
       (term) => term.toLowerCase() == 'hey memo',
     );
@@ -965,6 +1490,26 @@ final class TranscriptCorrectionSupervisor {
         '$agentGuidance Known acoustic aliases: ${jsonEncode(acousticAliases)}. '
         'An exact configured command name may be normalized in place. Never '
         'insert a command name when the audio does not plausibly contain it.';
+  }
+
+  static Map<String, List<String>> _acousticAliasesForTerms(
+    Iterable<String> terms,
+  ) {
+    final acousticAliases = <String, List<String>>{};
+    const knownAliases = <String, List<String>>{
+      'flux': <String>['plus', 'plux', 'flex', 'flax', 'fox'],
+      'brock': <String>['broke', 'block', 'brook', 'broc'],
+      'pike': <String>['bike', 'pipe', 'pyke'],
+      'wolf': <String>['woolf', 'woof', 'wolfe'],
+      'hey memo': <String>['hey me mo', 'hey mimo'],
+    };
+    for (final term in terms) {
+      final aliases = knownAliases[term.toLowerCase()];
+      if (aliases != null) {
+        acousticAliases[term] = aliases;
+      }
+    }
+    return acousticAliases;
   }
 
   static Future<void> _atomicWriteText(String path, String value) async {

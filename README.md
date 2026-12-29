@@ -426,9 +426,11 @@ with one-second overlap only at that emergency rollover. Completed chunks update
 only the final assembled conversation can trigger a command. One second of
 pre-roll protects opening words. Stop/disconnect durably flushes the tail.
 These timing overrides apply only to MOSS; the modular audio system retains
-its existing endpoints and chunk limits. All glasses-bound text is limited to
-ASCII letters, digits, spaces, and line breaks, capped at 2,000 bytes. Unsupported
-characters become spaces; an all-filtered result clears the previous display.
+its existing endpoints and chunk limits. Messages on the glasses use ASCII
+letters, digits, spaces, and line breaks, capped at 2,000 bytes. Work Bench also
+allows `>` and `<` in the navigation positions of the history selector and
+agent controls. Unsupported characters become spaces. A fully filtered message
+clears the previous display.
 Phone transcripts and conversation files retain their original text.
 Speaker labels restart in each chunk and do not establish cross-chunk identity.
 This is chunked live transcription, with several seconds of inference latency,
@@ -873,6 +875,12 @@ Then:
    or **Events** for the 30 most recent in-app events.
 4. Tap **Connect devices**. Work Bench scans for the G2 pair and R1, connects
    them, and releases the temporary R1 setup link after Tri-Sync handoff.
+   The Even app can stay closed. Android can reuse both bonded lenses after
+   the first successful scan and connection. If either lens is missing, wake
+   the glasses, close the Even app and try again. **Tools → Diagnostics**
+   shows the [installed firmware on both lenses](docs/G2_FIRMWARE_CONTROL.md).
+   If Bluetooth turns off during a session, Work Bench pauses retries
+   until Bluetooth is back on. Tapping **Disconnect** cancels the retries.
 5. Speak to pulse the dot and use the ring to display gestures.
 6. Tap **Disconnect** to reset the complete wearable connection.
 

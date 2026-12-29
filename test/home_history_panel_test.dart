@@ -492,6 +492,164 @@ void main() {
     );
   }
 
+  for (final multipleAgents in [false, true]) {
+    testWidgets(
+      'conversation turn manual reprocess button handles multipleAgents=$multipleAgents',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(390, 844));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final turn = _turn(
+          id: 'offline-turn',
+          label: 'You',
+          text: 'Hey flex, run the synthetic bild check when connected.',
+          updatedAt: DateTime(2026, 1, 1, 9, 30),
+          primary: true,
+        );
+        const primary = VoiceWebSocketAgentTarget(
+          agentName: 'Agent One',
+          endpointId: 'endpoint-one',
+        );
+        const secondary = VoiceWebSocketAgentTarget(
+          agentName: 'Agent Two',
+          endpointId: 'endpoint-two',
+        );
+        final correction = Completer<void>();
+        final acknowledgement = Completer<void>();
+        var delivery = SavedTranscriptDeliveryState.unsent;
+        String? correctedText;
+        VoiceWebSocketAgentTarget? sentTo;
+
+        await tester.pumpWidget(
+          _app(
+            StatefulBuilder(
+              builder: (context, update) => HomeHistoryPanel(
+                events: const [],
+                conversations: [turn],
+                agentTargets: [primary, if (multipleAgents) secondary],
+                analysisEnabled: true,
+                needsEnrollment: false,
+                analysisState: 'ready',
+                knownSpeakerCount: 1,
+                pendingConversationCount: 0,
+                isLoadingConversations: false,
+                isStorageBusy: false,
+                conversationTurnDeliveryState: (_) => delivery,
+                conversationTurnCorrectedText: (_) => correctedText,
+                onSendConversationTurn: (source, agent) async {
+                  expect(source.id, turn.id);
+                  sentTo = agent;
+                  update(
+                    () => delivery = SavedTranscriptDeliveryState.correcting,
+                  );
+                  await correction.future;
+                  update(() {
+                    correctedText =
+                        'Flux, run the synthetic build check when connected.';
+                    delivery = SavedTranscriptDeliveryState.sending;
+                  });
+                  await acknowledgement.future;
+                  update(() => delivery = SavedTranscriptDeliveryState.sent);
+                  return null;
+                },
+              ),
+            ),
+          ),
+        );
+
+        await tester.tap(find.text('Conversation'));
+        await tester.pumpAndSettle();
+
+        final button = find.byKey(
+          const ValueKey<String>('conversation-send-offline-turn'),
+        );
+        expect(button, findsOneWidget);
+        expect(tester.getSize(button), const Size(48, 48));
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        if (multipleAgents) {
+          expect(sentTo, isNull);
+          await tester.tap(
+            find.widgetWithText(
+              PopupMenuItem<VoiceWebSocketAgentTarget>,
+              secondary.agentName,
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        expect(sentTo, multipleAgents ? secondary : primary);
+        expect(find.textContaining('Running correction…'), findsOneWidget);
+
+        correction.complete();
+        await tester.pumpAndSettle();
+        expect(find.text('Corrected'), findsOneWidget);
+        expect(
+          find.text('Flux, run the synthetic build check when connected.'),
+          findsOneWidget,
+        );
+        expect(
+          find.textContaining('Awaiting agent acknowledgement'),
+          findsOneWidget,
+        );
+
+        acknowledgement.complete();
+        await tester.pumpAndSettle();
+        expect(find.textContaining('Sent to agent'), findsOneWidget);
+        expect(button, findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets('conversation turn manual send shows error when disconnected', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final turn = _turn(
+      id: 'disconnected-turn',
+      label: 'You',
+      text: 'Hey Flux, check status.',
+      updatedAt: DateTime(2026, 1, 1, 9, 30),
+      primary: true,
+    );
+    await tester.pumpWidget(
+      _app(
+        HomeHistoryPanel(
+          events: const [],
+          conversations: [turn],
+          agentTargets: const [
+            VoiceWebSocketAgentTarget(
+              endpointId: 'endpoint-one',
+              agentName: 'Flux',
+            ),
+          ],
+          analysisEnabled: true,
+          needsEnrollment: false,
+          analysisState: 'ready',
+          knownSpeakerCount: 1,
+          pendingConversationCount: 0,
+          isLoadingConversations: false,
+          isStorageBusy: false,
+          conversationTurnDeliveryState: (_) =>
+              SavedTranscriptDeliveryState.unsent,
+          onSendConversationTurn: (_, target) async =>
+              'Connect to ${target.agentName} before sending.',
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('Conversation'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey<String>('conversation-send-disconnected-turn')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Connect to Flux before sending.'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('retains the original Messages folder picker', (tester) async {
     var chooseCount = 0;
     await tester.pumpWidget(

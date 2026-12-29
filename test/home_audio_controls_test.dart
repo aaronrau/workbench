@@ -10,6 +10,38 @@ import 'package:flutter_reactive_ble/flutter_reactive_ble.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  for (final off in [true, false]) {
+    testWidgets('shows an actionable connection hint when bluetoothOff=$off', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      ReactiveBlePlatform.instance = _FakeReactiveBlePlatform();
+      final controller = _AudioControlsController()
+        ..bleStatus = off ? BleStatus.poweredOff : BleStatus.ready;
+      controller.scan.complete();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildWorkBenchTheme(),
+          home: HomePage(controller: controller),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.text('Connect devices'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(controller.scanStarted, !off);
+      expect(
+        find.textContaining(off ? 'Turn on Bluetooth' : 'close the Even app'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Bad state'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+  }
+
   testWidgets(
     'history refresh cannot block microphone restart or claim Bluetooth is connecting',
     (tester) async {
