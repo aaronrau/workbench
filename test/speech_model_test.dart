@@ -63,4 +63,20 @@ void main() {
     expect(speechModelForId('not-a-model'), isNull);
     expect(speechModelForId(null), isNull);
   });
+
+  test('resolves persisted Gemma audio language choices with auto fallback', () {
+    expect(GemmaAudioLanguage.fromId('auto'), GemmaAudioLanguage.auto);
+    expect(GemmaAudioLanguage.fromId('zh'), GemmaAudioLanguage.chinese);
+    expect(GemmaAudioLanguage.fromId('Chinese'), GemmaAudioLanguage.chinese);
+    expect(GemmaAudioLanguage.fromId('mandarin'), GemmaAudioLanguage.chinese);
+    expect(GemmaAudioLanguage.fromId('ja'), GemmaAudioLanguage.japanese);
+    expect(GemmaAudioLanguage.fromId('japanese'), GemmaAudioLanguage.japanese);
+    expect(GemmaAudioLanguage.fromId('yue'), GemmaAudioLanguage.cantonese);
+    expect(GemmaAudioLanguage.fromId('ko'), GemmaAudioLanguage.korean);
+    expect(GemmaAudioLanguage.fromId('es'), GemmaAudioLanguage.spanish);
+    expect(GemmaAudioLanguage.fromId('fr'), GemmaAudioLanguage.french);
+    expect(GemmaAudioLanguage.fromId('en'), GemmaAudioLanguage.english);
+    expect(GemmaAudioLanguage.fromId('unknown'), GemmaAudioLanguage.auto);
+    expect(GemmaAudioLanguage.fromId(null), GemmaAudioLanguage.auto);
+  });
 }

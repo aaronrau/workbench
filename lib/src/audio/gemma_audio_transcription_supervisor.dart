@@ -21,28 +21,63 @@ final class GemmaAudioTranscriptionSupervisor
     required this.onTranscript,
     required this.onStatus,
     GemmaCorrectionClient? client,
+    GemmaAudioLanguage audioLanguage = GemmaAudioLanguage.auto,
     this.requestTimeout = const Duration(seconds: 45),
     this.retryDelayOverride,
-  }) : _client = client ?? PlatformGemmaCorrectionClient();
+  }) : _client = client ?? PlatformGemmaCorrectionClient(),
+       _audioLanguage = audioLanguage;
 
   static const Duration maximumAudioWindow = Duration(seconds: 24);
   static const Duration audioWindowOverlap = Duration(milliseconds: 500);
   static const int _wavHeaderBytes = 44;
 
-  static const String audioTranslateInstructions =
-      'You listen to audio from smart glasses and output accurate, natural '
-      'English text in one step. If the speech is in English, transcribe it '
-      'faithfully. If the speech is in any other language or mixes languages, '
-      'translate it directly into natural, concise English. Preserve wake '
-      'phrases such as "Hey Memo" and exact names, numbers, and commands. '
-      'Output ONLY the English text with no notes, speaker labels, or quotes. '
-      'If the audio contains only silence, background noise, or no '
-      'intelligible speech, output exactly: [NO_SPEECH]';
+  static String buildInstructions(GemmaAudioLanguage language) {
+    if (language == GemmaAudioLanguage.english) {
+      return 'You transcribe spoken English audio from smart glasses '
+          'accurately. Preserve wake phrases such as "Hey Memo", exact names, '
+          'numbers, and commands. Output ONLY the English transcript on a '
+          'single line with no notes, speaker labels, or quotes. If there is '
+          'no intelligible speech, output exactly: [NO_SPEECH]';
+    }
+    if (language == GemmaAudioLanguage.auto) {
+      return 'You are an expert multilingual speech-to-English translator. '
+          'The audio may be Mandarin Chinese, Cantonese, Japanese, Korean, '
+          'English, or another language. Always translate any non-English '
+          'speech directly into fluent, natural English. NEVER output '
+          'non-English characters, Chinese/Japanese/Korean script, romaji, '
+          'pinyin, or phonetic transliteration. If the speaker is speaking '
+          'English, write their exact English words (preserving commands such '
+          'as "Hey Memo, take a note" or "Hey Memo, stop"). Output ONLY the '
+          'English text on a single line with no notes, speaker labels, or '
+          'quotes. If there is no intelligible speech, output exactly: '
+          '[NO_SPEECH]';
+    }
+    final name = language.languageName!;
+    return 'You are an expert $name-to-English speech translator. Listen to '
+        'the spoken $name audio and translate its meaning directly into '
+        'fluent, natural English. Output ONLY the English translation on a '
+        'single line. NEVER output $name characters, romaji, pinyin, phonetic '
+        'spelling, speaker labels, quotes, or notes. If the speaker says an '
+        'English voice command such as "Hey Memo, take a note" or "Hey Memo, '
+        'stop", output that English command verbatim. If there is no '
+        'intelligible speech, output exactly: [NO_SPEECH]';
+  }
 
-  static const String _audioUserPrompt =
-      'Transcribe English speech or translate non-English speech directly '
-      'into natural English. Output only the English text, or [NO_SPEECH] if '
-      'there is no speech.';
+  static String buildUserPrompt(GemmaAudioLanguage language) {
+    if (language == GemmaAudioLanguage.english) {
+      return 'Transcribe the spoken English in this audio verbatim. Output '
+          'only the transcript, or [NO_SPEECH] if there is no speech.';
+    }
+    if (language == GemmaAudioLanguage.auto) {
+      return 'Translate all speech in this audio directly into natural '
+          'English. Output ONLY English (never non-English script, romaji, or '
+          'pinyin), or [NO_SPEECH] if there is no speech.';
+    }
+    final name = language.languageName!;
+    return 'Translate the spoken $name in this audio directly into natural '
+        'English. Output ONLY the English translation (never $name text, '
+        'romaji, or pinyin), or [NO_SPEECH] if there is no speech.';
+  }
 
   static final RegExp _noSpeechPattern = RegExp(
     r'^[\[\(\s*_]*(?:no[\s_-]*speech|silence|blank[\s_-]*audio|inaudible|'
@@ -69,6 +104,13 @@ final class GemmaAudioTranscriptionSupervisor
   bool _disposed = false;
   bool _processing = false;
   String? _activeJobId;
+  GemmaAudioLanguage _audioLanguage;
+
+  GemmaAudioLanguage get audioLanguage => _audioLanguage;
+
+  void setAudioLanguage(GemmaAudioLanguage language) {
+    _audioLanguage = language;
+  }
 
   @override
   String? activeProvider;
@@ -189,6 +231,9 @@ final class GemmaAudioTranscriptionSupervisor
       );
 
       final stopwatch = Stopwatch()..start();
+      final language = _audioLanguage;
+      final instructions = buildInstructions(language);
+      final userPrompt = buildUserPrompt(language);
       final windowOutputs = <String>[];
       var lastProvider = activeProvider ?? 'gpu+cpu_audio';
       for (final windowPath in windowPaths) {
@@ -199,8 +244,8 @@ final class GemmaAudioTranscriptionSupervisor
           GemmaCorrectionRequest(
             modelPath: modelPath,
             modelId: gemma4E4bModel.id,
-            instructions: audioTranslateInstructions,
-            transcript: _audioUserPrompt,
+            instructions: instructions,
+            transcript: userPrompt,
             audioPath: windowPath,
             timeoutMs: requestTimeout.inMilliseconds,
             task: GemmaTextTask.audioTranslateToEn,
@@ -243,7 +288,8 @@ final class GemmaAudioTranscriptionSupervisor
         '[WorkBench][Transcription] state=completed segment=$id '
         'model=${model.definition.id} provider=$lastProvider '
         'audio_ms=${wavInfo.audioMs} decode_ms=${stopwatch.elapsedMilliseconds} '
-        'windows=${windowPaths.length} total_ms=$totalMs lang=en',
+        'windows=${windowPaths.length} total_ms=$totalMs lang=en '
+        'audio_lang=${language.id}',
       );
       onTranscript(
         TranscriptionResult(

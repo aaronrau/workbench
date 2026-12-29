@@ -171,6 +171,105 @@ void main() {
       expect(result.text, 'Recovered speech.');
     },
   );
+
+  test(
+    'builds anti-romaji translation prompts and applies language changes without reloading',
+    () async {
+      final autoPrompt = GemmaAudioTranscriptionSupervisor.buildUserPrompt(
+        GemmaAudioLanguage.auto,
+      );
+      final autoInstructions =
+          GemmaAudioTranscriptionSupervisor.buildInstructions(
+            GemmaAudioLanguage.auto,
+          );
+      expect(autoPrompt, contains('Translate all speech'));
+      expect(autoPrompt, contains('romaji'));
+      expect(autoInstructions, contains('NEVER output non-English characters'));
+      expect(autoInstructions, contains('romaji'));
+      expect(autoInstructions, contains('pinyin'));
+
+      final jaInstructions =
+          GemmaAudioTranscriptionSupervisor.buildInstructions(
+            GemmaAudioLanguage.japanese,
+          );
+      final jaPrompt = GemmaAudioTranscriptionSupervisor.buildUserPrompt(
+        GemmaAudioLanguage.japanese,
+      );
+      expect(jaInstructions, contains('Japanese-to-English'));
+      expect(jaInstructions, contains('NEVER output Japanese characters'));
+      expect(jaPrompt, contains('spoken Japanese in this audio'));
+
+      final enPrompt = GemmaAudioTranscriptionSupervisor.buildUserPrompt(
+        GemmaAudioLanguage.english,
+      );
+      expect(enPrompt, contains('Transcribe the spoken English'));
+
+      final results = <TranscriptionResult>[];
+      final statuses = <String>[];
+      var nextResult = Completer<TranscriptionResult>();
+      client.scriptedResponses.addAll(<String>[
+        'Is your computer working today?',
+        'Good morning, where are you going?',
+      ]);
+
+      final supervisor = GemmaAudioTranscriptionSupervisor(
+        model: const TranscriptionModelPaths(
+          definition: gemma4E4bAudioModel,
+          tokens: '',
+          model: '/private/workbench/models/gemma-4-e4b-it/gemma-4-E4B-it.litertlm',
+        ),
+        speechPath: speech.path,
+        client: client,
+        audioLanguage: GemmaAudioLanguage.chinese,
+        onTranscript: (result) {
+          results.add(result);
+          if (!nextResult.isCompleted) {
+            nextResult.complete(result);
+          }
+        },
+        onStatus: (message, {bool isError = false}) => statuses.add(message),
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+
+      final wav1 = File('${speech.path}/seg-zh.wav');
+      _writeSyntheticWav(wav1, durationMs: 2000);
+      supervisor.transcribe('seg-zh', wav1.path);
+      await nextResult.future.timeout(const Duration(seconds: 5));
+
+      expect(
+        client.requests.first.instructions,
+        contains('Mandarin Chinese-to-English'),
+      );
+      expect(
+        client.requests.first.transcript,
+        contains('spoken Mandarin Chinese in this audio'),
+      );
+      expect(statuses.join('\n'), contains('audio_lang=zh'));
+
+      nextResult = Completer<TranscriptionResult>();
+      supervisor.setAudioLanguage(GemmaAudioLanguage.japanese);
+      expect(supervisor.audioLanguage, GemmaAudioLanguage.japanese);
+
+      final wav2 = File('${speech.path}/seg-ja.wav');
+      _writeSyntheticWav(wav2, durationMs: 2000);
+      supervisor.transcribe('seg-ja', wav2.path);
+      await nextResult.future.timeout(const Duration(seconds: 5));
+
+      expect(client.prepareAudioFlags, <bool>[true]);
+      expect(client.requests, hasLength(2));
+      expect(client.requests.last.instructions, contains('Japanese-to-English'));
+      expect(
+        client.requests.last.transcript,
+        contains('spoken Japanese in this audio'),
+      );
+      expect(statuses.join('\n'), contains('audio_lang=ja'));
+      expect(results.map((r) => r.text), <String>[
+        'Is your computer working today?',
+        'Good morning, where are you going?',
+      ]);
+    },
+  );
 }
 
 void _writeSyntheticWav(File target, {required int durationMs}) {
