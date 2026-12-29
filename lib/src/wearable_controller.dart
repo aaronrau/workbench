@@ -1015,8 +1015,11 @@ base class WearableController extends ChangeNotifier
       );
     }
     if (_sharedAudioExportStore.hasSharedFolder) {
-      unawaited(_syncWebSocketMessages());
-      unawaited(_syncVoiceMemos());
+      unawaited(
+        _syncVoiceMemos().whenComplete(
+          () => unawaited(_syncWebSocketMessages()),
+        ),
+      );
     }
     _selectedSpeechModel = await _speechModelPreferences.load();
     final audioPreferences = await SharedPreferences.getInstance();

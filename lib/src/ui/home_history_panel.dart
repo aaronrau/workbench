@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../audio/shared_audio_export_store.dart';
 import '../audio/keyword_highlights.dart';
 import '../audio/voice_memo_models.dart';
+import '../audio/voice_memo_store.dart';
 import '../ble/ble_models.dart';
 import '../websocket/agent_exchange_store.dart';
 import '../websocket/voice_websocket_client.dart';
@@ -1524,7 +1525,7 @@ final class _HomeHistoryPanelState extends State<HomeHistoryPanel>
                   '${memo.sources.length} '
                   '${memo.sources.length == 1 ? 'utterance' : 'utterances'} · '
                   '${_savedLabel(context, memo.updatedAt)}'
-                  '${memo.note.trim().isEmpty ? '' : (widget.sharedFolderName == null ? ' · app-only .md' : ' · ${memo.id}.md in ${widget.sharedFolderName}/${SharedAudioExportStore.memoSubdirectoryName}')}'
+                  '${memo.note.trim().isEmpty ? '' : (widget.sharedFolderName == null ? ' · app-only .md' : ' · ${VoiceMemoStore.markdownFileName(memo)} in ${widget.sharedFolderName}/${SharedAudioExportStore.memoSubdirectoryName}')}'
                   '${memo.errorCode == null ? '' : ' · original retained'}',
                   style: theme.textTheme.bodySmall,
                 ),

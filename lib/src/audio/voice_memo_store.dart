@@ -45,7 +45,30 @@ final class VoiceMemoStore {
     return '# Voice Note\n\n$trimmed\n';
   }
 
-  String markdownPathFor(String id) => '${_requireRoot().path}/$id.md';
+  static const int _maximumEpochMilliseconds = 9999999999999;
+
+  /// Returns a stable, fixed-width reverse-timestamp Markdown filename so file
+  /// browsers and editors that sort alphabetically A–Z or naturally (such as
+  /// Slate) display the newest voice notes first.
+  static String markdownFileName(VoiceMemoRecord record) {
+    final utc = record.createdAt.toUtc();
+    final clampedMs = utc.millisecondsSinceEpoch.clamp(
+      0,
+      _maximumEpochMilliseconds,
+    );
+    final inverted = (_maximumEpochMilliseconds - clampedMs)
+        .toString()
+        .padLeft(13, '0');
+    String two(int value) => value.toString().padLeft(2, '0');
+    final date = '${utc.year}${two(utc.month)}${two(utc.day)}';
+    final time = '${two(utc.hour)}${two(utc.minute)}${two(utc.second)}';
+    return '$inverted-$date-$time.md';
+  }
+
+  String markdownPathForRecord(VoiceMemoRecord record) =>
+      '${_requireRoot().path}/${markdownFileName(record)}';
+
+  String _legacyMarkdownPathFor(String id) => '${_requireRoot().path}/$id.md';
 
   Future<List<VoiceMemoRecord>> loadRecords() async {
     final records = <VoiceMemoRecord>[];
@@ -76,13 +99,15 @@ final class VoiceMemoStore {
     if (markdown.isEmpty) {
       return null;
     }
-    final note = File(markdownPathFor(record.id));
+    final note = File(markdownPathForRecord(record));
     await _atomicWrite(note, markdown);
+    await _deleteLegacyMarkdownIfDifferent(record, note.path);
     return note.path;
   }
 
-  /// Lists every non-empty saved Markdown note, generating `.md` derivatives
-  /// for older records migrated from `.memo.txt`.
+  /// Lists every non-empty saved Markdown note in descending (newest-first)
+  /// filename order, generating descending `.md` derivatives for older records
+  /// migrated from `.memo.txt` or ascending `<id>.md` names.
   Future<List<String>> savedMarkdownPaths({
     Iterable<VoiceMemoRecord> records = const <VoiceMemoRecord>[],
   }) async {
@@ -92,10 +117,11 @@ final class VoiceMemoStore {
       if (markdown.isEmpty) {
         continue;
       }
-      final file = File(markdownPathFor(record.id));
+      final file = File(markdownPathForRecord(record));
       if (!await file.exists()) {
         await _atomicWrite(file, markdown);
       }
+      await _deleteLegacyMarkdownIfDifferent(record, file.path);
     }
     final paths = <String>[];
     await for (final entity in root.list()) {
@@ -109,6 +135,16 @@ final class VoiceMemoStore {
     }
     paths.sort();
     return paths;
+  }
+
+  Future<void> _deleteLegacyMarkdownIfDifferent(
+    VoiceMemoRecord record,
+    String canonicalPath,
+  ) async {
+    final legacy = File(_legacyMarkdownPathFor(record.id));
+    if (legacy.path != canonicalPath && await legacy.exists()) {
+      await legacy.delete();
+    }
   }
 
   Directory _requireRoot() {
