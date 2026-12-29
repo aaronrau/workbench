@@ -3925,6 +3925,7 @@ base class WearableController extends ChangeNotifier
       return;
     }
     try {
+      await _sharedAudioExportStore.ensureMemoFolder();
       final paths = await _voiceMemo.savedMarkdownPaths();
       if (paths.isEmpty) {
         return;

@@ -1347,7 +1347,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Listening for notes…'), findsOneWidget);
     expect(find.text('No dictated content.'), findsOneWidget);
-    expect(find.textContaining('memo-exported.md in Notes'), findsOneWidget);
+    expect(
+      find.textContaining('memo-exported.md in Notes/_Memo'),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 

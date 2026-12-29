@@ -64,6 +64,8 @@ class MainActivity : FlutterActivity() {
             "workbench-speaker-signatures.wbprofiles"
         private const val MAX_SPEAKER_SIGNATURE_RECOVERY_BYTES =
             2 * 1024 * 1024
+        private const val MEMO_SUBDIRECTORY_NAME = "_Memo"
+        private const val MEMO_SUBDIRECTORY_INDEX_KEY = "_Memo/"
         private const val CHOOSE_DIRECTORY_REQUEST = 4201
     }
 
@@ -307,6 +309,7 @@ class MainActivity : FlutterActivity() {
                     }
                     exportFiles(paths, result)
                 }
+                "ensureMemoDirectory" -> ensureMemoDirectory(result)
                 "readCorrectionInstructions" ->
                     readCorrectionInstructions(result)
                 "writeCorrectionInstructions" -> {
@@ -748,6 +751,60 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun ensureMemoDirectory(result: MethodChannel.Result) {
+        val directory = storedDirectoryUri()
+        if (directory == null) {
+            result.error(
+                "directory_unavailable",
+                "Choose the shared save folder again.",
+                null,
+            )
+            return
+        }
+        storageExecutor.execute {
+            try {
+                resolveOrCreateMemoDirectory(directory)
+                runOnUiThread { result.success(null) }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    result.error(
+                        "memo_directory_failed",
+                        "Could not create the $MEMO_SUBDIRECTORY_NAME folder.",
+                        null,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun resolveOrCreateMemoDirectory(directory: Uri): Uri {
+        val indexed = indexedDocument(directory, MEMO_SUBDIRECTORY_INDEX_KEY)
+        if (indexed != null && isDirectoryDocument(indexed)) {
+            return indexed
+        }
+        val existing = existingDirectoryChild(directory, MEMO_SUBDIRECTORY_NAME)
+        if (existing != null) {
+            rememberDocument(MEMO_SUBDIRECTORY_INDEX_KEY, existing)
+            return existing
+        }
+        val rootDocument =
+            DocumentsContract.buildDocumentUriUsingTree(
+                directory,
+                DocumentsContract.getTreeDocumentId(directory),
+            )
+        val created =
+            DocumentsContract.createDocument(
+                contentResolver,
+                rootDocument,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                MEMO_SUBDIRECTORY_NAME,
+            ) ?: throw IllegalStateException(
+                "The document provider rejected the memo subfolder.",
+            )
+        rememberDocument(MEMO_SUBDIRECTORY_INDEX_KEY, created)
+        return created
+    }
+
     private fun exportInternalFile(
         directory: Uri,
         sourcePath: String,
@@ -759,37 +816,59 @@ class MainActivity : FlutterActivity() {
         ) {
             throw SecurityException("Source is outside app storage.")
         }
+        val extension = source.extension.lowercase()
         val mimeType =
-            when (source.extension.lowercase()) {
+            when (extension) {
                 "wav" -> "audio/wav"
                 "txt" -> "text/plain"
                 "md" -> "text/markdown"
                 else -> throw IllegalArgumentException("Unsupported export type.")
             }
-        val rootDocument =
-            DocumentsContract.buildDocumentUriUsingTree(
-                directory,
-                DocumentsContract.getTreeDocumentId(directory),
-            )
-        val indexedTarget = indexedDocument(directory, source.name)
+        val isMarkdownMemo = extension == "md"
+        val exportKey =
+            if (isMarkdownMemo) {
+                "$MEMO_SUBDIRECTORY_NAME/${source.name}"
+            } else {
+                source.name
+            }
+        val indexedTarget = indexedDocument(directory, exportKey)
         if (indexedTarget != null) {
-            if (sharedHistoryCache.isCurrentExport(source)) {
+            if (sharedHistoryCache.isCurrentExport(source, exportKey)) {
                 return false
             }
-            if (!sharedHistoryCache.hasExportRecord(source.name) &&
+            if (!sharedHistoryCache.hasExportRecord(exportKey) &&
                 sharedDocumentIsCurrent(indexedTarget, source)
             ) {
                 updateHistoryCache(directory, source)
-                sharedHistoryCache.markExported(source)
+                sharedHistoryCache.markExported(source, exportKey)
                 return false
             }
         }
+        val parentDocument =
+            if (isMarkdownMemo) {
+                resolveOrCreateMemoDirectory(directory)
+            } else {
+                DocumentsContract.buildDocumentUriUsingTree(
+                    directory,
+                    DocumentsContract.getTreeDocumentId(directory),
+                )
+            }
         val target =
             indexedTarget
-                ?: existingExportChild(directory, source.name)
+                ?: (
+                    if (isMarkdownMemo) {
+                        existingChildInParent(
+                            directory,
+                            parentDocument,
+                            source.name,
+                        )
+                    } else {
+                        existingExportChild(directory, source.name)
+                    }
+                )
                 ?: DocumentsContract.createDocument(
                     contentResolver,
-                    rootDocument,
+                    parentDocument,
                     mimeType,
                     source.name,
                 )
@@ -800,9 +879,9 @@ class MainActivity : FlutterActivity() {
                 output.flush()
             } ?: throw IllegalStateException("The document provider is not writable.")
         }
-        rememberDocument(source.name, target)
+        rememberDocument(exportKey, target)
         updateHistoryCache(directory, source)
-        sharedHistoryCache.markExported(source)
+        sharedHistoryCache.markExported(source, exportKey)
         return true
     }
 
@@ -1958,6 +2037,78 @@ class MainActivity : FlutterActivity() {
             findChild(directory, name)
         }
     }
+
+    private fun existingDirectoryChild(directory: Uri, name: String): Uri? =
+        existingExportChild(directory, name)?.takeIf(::isDirectoryDocument)
+
+    private fun existingChildInParent(
+        directory: Uri,
+        parentDocument: Uri,
+        name: String,
+    ): Uri? {
+        if (directory.authority == "com.android.externalstorage.documents") {
+            val parentId = DocumentsContract.getDocumentId(parentDocument)
+            val candidate =
+                DocumentsContract.buildDocumentUriUsingTree(
+                    directory,
+                    "$parentId/$name",
+                )
+            return candidate.takeIf(::documentExists)
+        }
+        return findChildInParent(directory, parentDocument, name)
+    }
+
+    private fun findChildInParent(
+        directory: Uri,
+        parentDocument: Uri,
+        displayName: String,
+    ): Uri? {
+        val children =
+            DocumentsContract.buildChildDocumentsUriUsingTree(
+                directory,
+                DocumentsContract.getDocumentId(parentDocument),
+            )
+        val projection =
+            arrayOf(
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            )
+        contentResolver.query(children, projection, null, null, null)?.use { cursor ->
+            val idColumn =
+                cursor.getColumnIndexOrThrow(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                )
+            val nameColumn =
+                cursor.getColumnIndexOrThrow(
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                )
+            while (cursor.moveToNext()) {
+                if (cursor.getString(nameColumn) == displayName) {
+                    return DocumentsContract.buildDocumentUriUsingTree(
+                        directory,
+                        cursor.getString(idColumn),
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    private fun isDirectoryDocument(document: Uri): Boolean =
+        try {
+            contentResolver.query(
+                document,
+                arrayOf(DocumentsContract.Document.COLUMN_MIME_TYPE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                cursor.moveToFirst() &&
+                    cursor.getString(0) == DocumentsContract.Document.MIME_TYPE_DIR
+            } == true
+        } catch (_: Exception) {
+            false
+        }
 
     private fun predictableExternalStorageChild(
         directory: Uri,
