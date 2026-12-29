@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:even_g2_r1_poc/src/audio/shared_audio_export_store.dart';
 import 'package:even_g2_r1_poc/src/audio/voice_memo_models.dart';
+import 'package:even_g2_r1_poc/src/audio/voice_memo_store.dart';
 import 'package:even_g2_r1_poc/src/ble/ble_models.dart';
 import 'package:even_g2_r1_poc/src/ui/home_history_panel.dart';
 import 'package:even_g2_r1_poc/src/ui/workbench_theme.dart';
@@ -1347,8 +1348,19 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Listening for notes…'), findsOneWidget);
     expect(find.text('No dictated content.'), findsOneWidget);
+    final expectedExportedName = VoiceMemoStore.markdownFileName(
+      VoiceMemoRecord(
+        id: 'memo-exported',
+        status: VoiceMemoStatus.finalized,
+        note: 'Meeting summary\n- Ship on Friday',
+        sources: const <VoiceMemoSource>[],
+        revision: 1,
+        createdAt: now.subtract(const Duration(seconds: 30)),
+        updatedAt: now.subtract(const Duration(seconds: 30)),
+      ),
+    );
     expect(
-      find.textContaining('memo-exported.md in Notes/_Memo'),
+      find.textContaining('$expectedExportedName in Notes/_Memo'),
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);

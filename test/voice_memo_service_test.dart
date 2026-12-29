@@ -821,7 +821,11 @@ void main() {
     final paths = await service.savedMarkdownPaths();
     expect(paths, hasLength(1));
     final mdPath = paths.single;
-    expect(mdPath, endsWith('memo-20261229-082602-000042.md'));
+    final expectedFileName = VoiceMemoStore.markdownFileName(
+      service.records.single,
+    );
+    expect(expectedFileName, endsWith('-20261229-082602.md'));
+    expect(mdPath, endsWith(expectedFileName));
     expect(exportedPaths, isNotEmpty);
     expect(exportedPaths.toSet(), <String>{mdPath});
 
@@ -834,18 +838,22 @@ void main() {
       isFalse,
     );
 
-    // Backfills .md for a legacy .memo.json record lacking a .md derivative.
+    // Backfills descending .md for a legacy .memo.json record, removes obsolete
+    // ascending <id>.md files, and sorts newer memos before older memos A-Z.
+    final earlier = now.subtract(const Duration(minutes: 5));
     final legacyRecord = VoiceMemoRecord(
       id: 'memo-legacy-123',
       status: VoiceMemoStatus.finalized,
       note: 'Legacy title\n- Migrated item',
       sources: const <VoiceMemoSource>[],
       revision: 1,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: earlier,
+      updatedAt: earlier,
     );
     File('${temp.path}/workbench/memos/memo-legacy-123.memo.json')
         .writeAsStringSync('${legacyRecord.encode()}\n');
+    File('${temp.path}/workbench/memos/memo-legacy-123.md')
+        .writeAsStringSync('# Stale ascending copy\n');
     await service.dispose();
     service = VoiceMemoService(
       log: (_, _, {bool isError = false}) {},
@@ -856,12 +864,18 @@ void main() {
     );
     await service.initialize();
     final migratedPaths = await service.savedMarkdownPaths();
+    final legacyFileName = VoiceMemoStore.markdownFileName(legacyRecord);
+    expect(legacyFileName, endsWith('-20261229-082102.md'));
+    expect(expectedFileName.compareTo(legacyFileName), lessThan(0));
+    expect(migratedPaths, hasLength(2));
+    expect(migratedPaths.first, endsWith(expectedFileName));
+    expect(migratedPaths.last, endsWith(legacyFileName));
     expect(
-      migratedPaths.any((path) => path.endsWith('memo-legacy-123.md')),
-      isTrue,
+      File('${temp.path}/workbench/memos/memo-legacy-123.md').existsSync(),
+      isFalse,
     );
     expect(
-      File('${temp.path}/workbench/memos/memo-legacy-123.md').readAsStringSync(),
+      File('${temp.path}/workbench/memos/$legacyFileName').readAsStringSync(),
       '# Legacy title\n\n- Migrated item\n',
     );
   });
