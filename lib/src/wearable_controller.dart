@@ -781,6 +781,10 @@ base class WearableController extends ChangeNotifier
       .toList(growable: false);
   String get selectedSpeechModelId => _selectedSpeechModel.id;
   String get selectedSpeechModelName => _selectedSpeechModel.displayName;
+  bool get usesGemmaAudio =>
+      _selectedSpeechModel.architecture == SpeechModelArchitecture.gemmaAudio;
+  GemmaAudioLanguage get gemmaAudioLanguage =>
+      _audioPipeline.gemmaAudioLanguage;
   bool get isSwitchingSpeechModel => _audioPipeline.isSwitchingModel;
   AudioSystem get audioSystem => _audioPipeline.audioSystem;
   bool get usesMoss => _audioPipeline.usesMoss;
@@ -1016,6 +1020,11 @@ base class WearableController extends ChangeNotifier
     }
     _selectedSpeechModel = await _speechModelPreferences.load();
     final audioPreferences = await SharedPreferences.getInstance();
+    _audioPipeline.setGemmaAudioLanguage(
+      GemmaAudioLanguage.fromId(
+        audioPreferences.getString('gemma_audio_language'),
+      ),
+    );
     _audioPipeline.mossExecutionProvider =
         audioPreferences.getString('moss_execution_provider') == 'cpu'
         ? MossExecutionProvider.cpu
@@ -1268,6 +1277,16 @@ base class WearableController extends ChangeNotifier
     await _audioPipeline.retryInitialize(
       transcriptionModel: _selectedSpeechModel,
     );
+  }
+
+  Future<void> selectGemmaAudioLanguage(GemmaAudioLanguage language) async {
+    if (_disposed) {
+      return;
+    }
+    _audioPipeline.setGemmaAudioLanguage(language);
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setString('gemma_audio_language', language.id);
+    _safeNotify();
   }
 
   Future<void> selectSpeechModel(String modelId) async {

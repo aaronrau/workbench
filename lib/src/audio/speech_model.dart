@@ -9,6 +9,35 @@ enum SpeechModelArchitecture {
   gemmaAudio,
 }
 
+enum GemmaAudioLanguage {
+  auto('auto', 'Auto → English', null),
+  chinese('zh', 'Mandarin → English', 'Mandarin Chinese'),
+  cantonese('yue', 'Cantonese → English', 'Cantonese'),
+  japanese('ja', 'Japanese → English', 'Japanese'),
+  korean('ko', 'Korean → English', 'Korean'),
+  spanish('es', 'Spanish → English', 'Spanish'),
+  french('fr', 'French → English', 'French'),
+  english('en', 'English only', 'English');
+
+  const GemmaAudioLanguage(this.id, this.displayName, this.languageName);
+
+  final String id;
+  final String displayName;
+  final String? languageName;
+
+  static GemmaAudioLanguage fromId(String? id) =>
+      switch (id?.trim().toLowerCase()) {
+        'zh' || 'chinese' || 'mandarin' => GemmaAudioLanguage.chinese,
+        'ja' || 'japanese' => GemmaAudioLanguage.japanese,
+        'yue' || 'cantonese' => GemmaAudioLanguage.cantonese,
+        'ko' || 'korean' => GemmaAudioLanguage.korean,
+        'es' || 'spanish' => GemmaAudioLanguage.spanish,
+        'fr' || 'french' => GemmaAudioLanguage.french,
+        'en' || 'english' => GemmaAudioLanguage.english,
+        _ => GemmaAudioLanguage.auto,
+      };
+}
+
 final class SpeechModelDefinition {
   const SpeechModelDefinition({
     required this.id,

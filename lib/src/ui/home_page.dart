@@ -728,6 +728,47 @@ final class _HomePageState extends State<HomePage> {
                       }
                     : null,
               ),
+              if (controller.usesGemmaAudio) ...[
+                const SizedBox(height: 12),
+                DropdownButtonFormField<GemmaAudioLanguage>(
+                  key: ValueKey<GemmaAudioLanguage>(
+                    controller.gemmaAudioLanguage,
+                  ),
+                  initialValue: controller.gemmaAudioLanguage,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Audio language',
+                  ),
+                  items: <DropdownMenuItem<GemmaAudioLanguage>>[
+                    for (final language in GemmaAudioLanguage.values)
+                      DropdownMenuItem<GemmaAudioLanguage>(
+                        value: language,
+                        child: Text(
+                          language.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                  ],
+                  onChanged: !_busy
+                      ? (language) async {
+                          if (language != null &&
+                              language != controller.gemmaAudioLanguage) {
+                            await _run(
+                              () =>
+                                  controller.selectGemmaAudioLanguage(language),
+                            );
+                          }
+                        }
+                      : null,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Pick the spoken language when Auto outputs original script '
+                  'or romaji. Applies immediately without reloading.',
+                  style: theme.textTheme.bodySmall,
+                ),
+              ],
             ],
             const SizedBox(height: 8),
             Text(

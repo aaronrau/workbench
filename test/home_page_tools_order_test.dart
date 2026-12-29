@@ -147,6 +147,101 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
+
+  testWidgets(
+    'shows Audio language selector on phone layout only for Gemma 4 E4B Audio',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      ReactiveBlePlatform.instance = _FakeReactiveBlePlatform();
+      final controller = _GemmaAudioController();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildWorkBenchTheme(),
+          home: HomePage(controller: controller),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byTooltip('Tools'));
+      await tester.pump();
+
+      final languagePicker = find.byType(
+        DropdownButtonFormField<GemmaAudioLanguage>,
+      );
+      await tester.scrollUntilVisible(
+        languagePicker,
+        180,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.ensureVisible(languagePicker);
+      await tester.pumpAndSettle();
+
+      expect(languagePicker, findsOneWidget);
+      expect(tester.getRect(languagePicker).right, lessThanOrEqualTo(390));
+      expect(find.text('Auto → English'), findsOneWidget);
+
+      await tester.tap(languagePicker);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Japanese → English').last);
+      await tester.pumpAndSettle();
+
+      expect(controller.selectedLanguage, GemmaAudioLanguage.japanese);
+      expect(find.text('Japanese → English'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+
+      // Non-Gemma-Audio model hides the Audio language selector.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildWorkBenchTheme(),
+          home: HomePage(controller: _RejectingController()),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byTooltip('Tools'));
+      await tester.pump();
+      expect(
+        find.byType(DropdownButtonFormField<GemmaAudioLanguage>),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
+}
+
+final class _GemmaAudioController extends WearableController {
+  GemmaAudioLanguage selectedLanguage = GemmaAudioLanguage.auto;
+
+  @override
+  StartupSnapshot get startup =>
+      const StartupSnapshot(phase: StartupPhase.ready, message: 'Ready');
+
+  @override
+  List<SpeechModelDefinition> get speechModels => availableSpeechModels;
+
+  @override
+  String get selectedSpeechModelId => gemma4E4bAudioModel.id;
+
+  @override
+  String get selectedSpeechModelName => gemma4E4bAudioModel.displayName;
+
+  @override
+  bool get usesGemmaAudio => true;
+
+  @override
+  GemmaAudioLanguage get gemmaAudioLanguage => selectedLanguage;
+
+  @override
+  Future<void> selectGemmaAudioLanguage(GemmaAudioLanguage language) async {
+    selectedLanguage = language;
+    notifyListeners();
+  }
 }
 
 final class _RejectingController extends WearableController {

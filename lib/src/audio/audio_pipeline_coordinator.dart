@@ -292,6 +292,7 @@ final class AudioPipelineCoordinator {
   int _meterPeak = 0;
   DateTime? _meterStartedAt;
   SpeechModelDefinition _selectedModel = defaultSpeechModel();
+  GemmaAudioLanguage _gemmaAudioLanguage = GemmaAudioLanguage.auto;
   TranscriptionModelPaths? _transcriptionPaths;
   String? _speechPath;
   List<String>? _inferenceProviders;
@@ -328,6 +329,21 @@ final class AudioPipelineCoordinator {
   bool get isSwitchingModel => _modelSwitching;
   bool get isExportingSharedAudio => _sharedExportOperations > 0;
   String get selectedModelId => _selectedModel.id;
+  GemmaAudioLanguage get gemmaAudioLanguage => _gemmaAudioLanguage;
+
+  void setGemmaAudioLanguage(GemmaAudioLanguage language) {
+    _gemmaAudioLanguage = language;
+    final transcription = _transcription;
+    if (transcription is GemmaAudioTranscriptionSupervisor) {
+      transcription.setAudioLanguage(language);
+    }
+    log(
+      'Pipeline',
+      '[WorkBench][Transcription] state=audio_language_changed '
+          'language=${language.id}',
+    );
+    onChanged();
+  }
   TranscriptCorrectionConfig get correctionConfig =>
       _correctionConfigStore.config;
   String? get correctionConfigValidationError =>
@@ -2270,6 +2286,7 @@ final class AudioPipelineCoordinator {
       return GemmaAudioTranscriptionSupervisor(
         model: model,
         speechPath: speechPath,
+        audioLanguage: _gemmaAudioLanguage,
         onTranscript: _onTranscript,
         onStatus: _transcriptionStatus,
       );
