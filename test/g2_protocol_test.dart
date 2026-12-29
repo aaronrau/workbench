@@ -419,40 +419,113 @@ void main() {
       expect(body[3], G2Protocol.fullPageTextWidth);
     });
 
-    test('builds a memo page with a persistent double-tap action header', () {
+    test('shows a single listening header line on memo trigger', () {
+      final pages = G2Protocol.memoPageContents('', status: 'Listening');
+      expect(pages, hasLength(1));
+      expect(pages.single, 'Listening... (double tap when done)');
+      expect(pages.single.split('\n'), hasLength(1));
+
+      final finalizing = G2Protocol.memoPageContents('', status: 'Finalizing');
+      expect(finalizing, <String>['Finalizing...']);
+    });
+
+    test('builds a memo page with a single-line header and carriage returns', () {
       final protocol = G2Protocol();
       final create = protocol.createMemoPage(
-        'Project note\nRemember the second item.',
-        status: 'Updating',
+        'First transcript line\nSecond transcript line',
+        status: 'Listening',
       );
       final update = protocol.updateMemoPage(
-        'Project note\nRemember the final item.',
+        'First transcript line\nSecond transcript line\nThird transcript line',
         status: 'Finalizing',
       );
 
-      expect(create, containsAllInOrder(utf8.encode('Double Tap to finish')));
-      expect(create, containsAllInOrder(utf8.encode('Updating')));
-      expect(create, containsAllInOrder(utf8.encode('Remember the second')));
+      expect(
+        G2Protocol.memoPageContents(
+          'First transcript line\nSecond transcript line',
+          status: 'Listening',
+        ),
+        <String>[
+          'Listening... (double tap when done)\n'
+              'First transcript line\n'
+              'Second transcript line',
+        ],
+      );
+      expect(
+        create,
+        containsAllInOrder(utf8.encode('Listening     double tap when done')),
+      );
+      expect(create, containsAllInOrder(utf8.encode('First transcript line\n')));
+      expect(create, containsAllInOrder(utf8.encode('Second transcript line')));
       expect(update, containsAllInOrder(utf8.encode('Finalizing')));
-      expect(update, containsAllInOrder(utf8.encode('Remember the final')));
+      expect(update, containsAllInOrder(utf8.encode('Third transcript line')));
     });
 
-    test('paginates a long live Memo into fixed-height swipe pages', () {
-      final note = List<String>.generate(
-        120,
-        (index) => 'memo${index.toString().padLeft(3, '0')}',
-      ).join(' ');
-      final pages = G2Protocol.memoPageContents(note, status: 'Updating');
-
-      expect(pages.length, greaterThan(1));
-      expect(pages.first, contains('[ Double Tap to finish ]'));
-      expect(pages.first, contains('[ 1/${pages.length} · Swipe to scroll ]'));
-      expect(pages.last, contains('memo119'));
-      expect(pages.last.split('\n'), hasLength(10));
-      expect(
-        pages.last,
-        contains('[ ${pages.length}/${pages.length} · Swipe to scroll ]'),
+    test('auto-scrolls tail-anchored 9-row pages as new transcripts are added', () {
+      final eightLines = List<String>.generate(
+        8,
+        (index) => 'line${index + 1}',
+      ).join('\n');
+      final singlePage = G2Protocol.memoPageContents(
+        eightLines,
+        status: 'Listening',
       );
+      expect(singlePage, hasLength(1));
+      expect(singlePage.single.split('\n'), hasLength(9));
+      expect(singlePage.single, isNot(contains('Swipe to scroll')));
+
+      final nineLines = List<String>.generate(
+        9,
+        (index) => 'line${index + 1}',
+      ).join('\n');
+      final twoPages = G2Protocol.memoPageContents(
+        nineLines,
+        status: 'Listening',
+      );
+      expect(twoPages, hasLength(2));
+      expect(twoPages.first.split('\n'), hasLength(9));
+      expect(twoPages.last.split('\n'), hasLength(9));
+      expect(twoPages.first, contains('[ 1/2 · Swipe to scroll ]'));
+      expect(twoPages.last, contains('[ 2/2 · Swipe to scroll ]'));
+      expect(
+        twoPages.last.split('\n').sublist(1, 8),
+        <String>['line3', 'line4', 'line5', 'line6', 'line7', 'line8', 'line9'],
+      );
+      expect(
+        G2Protocol.memoPageContent(nineLines, status: 'Listening'),
+        twoPages.last,
+      );
+
+      // Adding one more transcript scrolls the tail window smoothly by 1 line.
+      final tenLines = '$nineLines\nline10';
+      final scrolledPages = G2Protocol.memoPageContents(
+        tenLines,
+        status: 'Updating',
+      );
+      expect(
+        scrolledPages.last.split('\n').first,
+        'Updating... (double tap when done)',
+      );
+      expect(
+        scrolledPages.last.split('\n').sublist(1, 8),
+        <String>[
+          'line4',
+          'line5',
+          'line6',
+          'line7',
+          'line8',
+          'line9',
+          'line10',
+        ],
+      );
+
+      // Very long notes retain the newest tail rather than truncating the end.
+      final hugeNote = '${'old ' * 1200}\nnewest trailing transcript';
+      final hugePages = G2Protocol.memoPageContents(
+        hugeNote,
+        status: 'Listening',
+      );
+      expect(hugePages.last, contains('newest trailing transcript'));
     });
 
     test('clears text with the firmware-compatible newline update', () {

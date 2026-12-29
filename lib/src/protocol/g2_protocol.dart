@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'g2_display_text.dart';
 import 'g2_firmware.dart';
+import 'g2_text_layout.dart';
 
 /// Even Realities G2 BLE identifiers recovered in MentraOS.
 abstract final class G2Ids {
@@ -1265,88 +1266,68 @@ final class G2Protocol {
   }
 
   static String memoPageContent(String note, {required String status}) {
-    return memoPageContents(note, status: status).first;
+    return memoPageContents(note, status: status).last;
   }
 
   static List<String> memoPageContents(String note, {required String status}) {
     final normalizedStatus = status.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final statusLabel = normalizedStatus.isEmpty
+        ? 'Listening'
+        : normalizedStatus;
+    final rawHeader = statusLabel.toLowerCase() == 'finalizing'
+        ? '$statusLabel...'
+        : '$statusLabel... (double tap when done)';
+    final fittedHeader = G2TextLayout.history.fitLine(
+      rawHeader,
+      G2TextLayout.history.wrappingWidthPixels,
+    );
     final normalizedNote = note
         .replaceAll(
           RegExp(r'[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]'),
           '',
         )
         .trim();
-    final boundedNote = _truncateRunes(normalizedNote, maximumMemoRunes);
-    final wrapped = _wrapDisplayLines(boundedNote, memoLineRunes);
-    final bodyLines = wrapped.isEmpty ? const <String>[''] : wrapped;
+    if (normalizedNote.isEmpty) {
+      return <String>[fittedHeader];
+    }
+    final boundedNote = _truncateTailRunes(normalizedNote, maximumMemoRunes);
+    final wrapped = G2TextLayout.history.wrapText(boundedNote);
+    if (wrapped.isEmpty) {
+      return <String>[fittedHeader];
+    }
+    final singlePageBodyLimit = G2TextLayout.history.maximumVisibleRows - 1;
+    if (wrapped.length <= singlePageBodyLimit) {
+      return <String>[
+        <String>[fittedHeader, ...wrapped].join('\n'),
+      ];
+    }
     final chunks = <List<String>>[];
-    for (
-      var start = 0;
-      start < bodyLines.length;
-      start += memoBodyLinesPerPage
-    ) {
-      final end = (start + memoBodyLinesPerPage).clamp(0, bodyLines.length);
-      chunks.add(bodyLines.sublist(start, end));
+    var start = 0;
+    while (start < wrapped.length) {
+      if (start + memoBodyLinesPerPage >= wrapped.length) {
+        final tailStart = wrapped.length - memoBodyLinesPerPage;
+        chunks.add(wrapped.sublist(tailStart, wrapped.length));
+        break;
+      }
+      chunks.add(wrapped.sublist(start, start + memoBodyLinesPerPage));
+      start += memoBodyLinesPerPage;
     }
     return List<String>.generate(chunks.length, (index) {
       final lines = <String>[
-        '[ Double Tap to finish ]',
-        _truncateRunes(normalizedStatus, memoLineRunes),
+        fittedHeader,
         ...chunks[index],
+        '[ ${index + 1}/${chunks.length} · Swipe to scroll ]',
       ];
-      while (lines.length < memoBodyLinesPerPage + 2) {
-        lines.add('');
-      }
-      lines.add(
-        chunks.length == 1
-            ? ''
-            : '[ ${index + 1}/${chunks.length} · Swipe to scroll ]',
-      );
       return lines.join('\n');
     }, growable: false);
   }
 
-  static List<String> _wrapDisplayLines(String value, int maximumRunes) {
-    final words = value
-        .trim()
-        .split(RegExp(r'\s+'))
-        .where((word) => word.isNotEmpty);
-    final lines = <String>[];
-    var line = '';
-    for (final sourceWord in words) {
-      var remaining = sourceWord;
-      while (remaining.runes.length > maximumRunes) {
-        if (line.isNotEmpty) {
-          lines.add(line);
-          line = '';
-        }
-        final runes = remaining.runes.toList(growable: false);
-        lines.add(String.fromCharCodes(runes.take(maximumRunes)));
-        remaining = String.fromCharCodes(runes.skip(maximumRunes));
-      }
-      if (remaining.isEmpty) {
-        continue;
-      }
-      final candidate = line.isEmpty ? remaining : '$line $remaining';
-      if (candidate.runes.length <= maximumRunes) {
-        line = candidate;
-      } else {
-        lines.add(line);
-        line = remaining;
-      }
-    }
-    if (line.isNotEmpty) {
-      lines.add(line);
-    }
-    return lines;
-  }
-
-  static String _truncateRunes(String value, int maximumRunes) {
+  static String _truncateTailRunes(String value, int maximumRunes) {
     final runes = value.runes.toList(growable: false);
     if (runes.length <= maximumRunes) {
       return value;
     }
-    return '${String.fromCharCodes(runes.take(maximumRunes - 1))}…';
+    return '…${String.fromCharCodes(runes.skip(runes.length - (maximumRunes - 1)))}';
   }
 
   Uint8List updateText(

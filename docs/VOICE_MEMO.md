@@ -124,26 +124,27 @@ When finalization begins, the memo stops accepting unrelated new turns, waits
 for any already claimed raw, translated, or revising utterances with a bounded
 watchdog, then saves the final note.
 
-During memo mode, the G2 page shows:
+During memo mode, the G2 page starts as a single line on trigger:
 
 ```text
-[ Double Tap to finish ]
-<Listening / Updating / Finalizing>
-
-<current memo note>
+Listening... (double tap when done)
 ```
 
-A live note is host-paginated into seven body rows beneath the fixed action and
-status rows. The newest page remains visible as revisions arrive. Swipe down
-advances, swipe up returns, and the first/last page boundaries do not wrap.
-Each multi-page draft shows `[ current/total · Swipe to scroll ]` on its final
-row. These gestures change only the local G2 projection and never route memo
-text to the Voice WebSocket.
+As each new transcript arrives, it is appended on a new line beneath the single
+header row (changing to `Updating... (double tap when done)` during background
+note revision and `Finalizing...` once stopping begins). Up to eight wrapped
+transcript lines fit directly beneath the header on one nine-row G2 page. Once
+lines exceed one screen, the host paginates into nine-row tail-anchored pages
+(header, seven body rows, and `[ current/total · Swipe to scroll ]`) and
+automatically scrolls to the most recently added lines whenever new transcript
+text arrives. Swipe down advances, swipe up returns, and the first/last page
+boundaries do not wrap. These gestures change only the local G2 projection and
+never route memo text to the Voice WebSocket.
 
 Memo display ownership pauses normal transcript, inbound-message, gesture-label,
 and visual pulse writes without stopping continuous LC3 capture. The phone
 retains the complete note; the glasses projection is sanitized, host-paginated,
-and bounded to 4096 characters.
+and keeps the latest 4096 characters.
 
 ## History, restart, and privacy
 

@@ -696,6 +696,45 @@ void main() {
     expect(service.lastFinalizedId, service.records.single.id);
   });
 
+  test(
+    'displayText is empty on memo trigger and separates each new transcript with a newline',
+    () async {
+      client.scriptedNotes.addAll(const <String>[
+        'Meeting notes\n- First point from Gemma',
+        'Meeting notes\n- First point from Gemma\n- Second point from Gemma',
+      ]);
+
+      await service.acceptFinalTranscript(
+        'seg-start',
+        'Hey Memo, take a note',
+      );
+      expect(service.isActive, isTrue);
+      expect(service.displayText, isEmpty);
+
+      service.acceptRawTranscript('seg-1', 'First spoken line');
+      expect(service.displayText, 'First spoken line');
+
+      await service.acceptFinalTranscript('seg-1', 'First spoken line.');
+      await _waitFor(() => service.activeMemo?.revision == 1);
+      expect(service.displayText, 'First spoken line.');
+
+      // A new raw transcript appears immediately on a new line even while
+      // active.note already holds an earlier Gemma revision.
+      service.acceptRawTranscript('seg-2', 'Second spoken line');
+      expect(service.displayText, 'First spoken line.\nSecond spoken line');
+
+      await service.acceptFinalTranscript('seg-2', 'Second spoken line.');
+      await _waitFor(() => service.activeMemo?.revision == 2);
+      expect(service.displayText, 'First spoken line.\nSecond spoken line.');
+
+      service.acceptRawTranscript('seg-3', 'Third spoken line');
+      expect(
+        service.displayText,
+        'First spoken line.\nSecond spoken line.\nThird spoken line',
+      );
+    },
+  );
+
   test('formats and exports notes as stable Markdown .md files', () async {
     final now = DateTime.utc(2026, 12, 29, 8, 26, 2, 0, 42);
     expect(
