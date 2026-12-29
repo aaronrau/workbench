@@ -6,6 +6,7 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import '../audio/transcript_correction_supervisor.dart';
 import 'voice_websocket_config.dart';
 
 enum VoiceWebSocketStatus {
@@ -389,17 +390,20 @@ final class VoiceWebSocketClient extends ChangeNotifier {
     if (text.isEmpty) {
       return null;
     }
+    if (evidenceTranscript != null &&
+        extractLeadingWakeWindow(evidenceTranscript) == null) {
+      return null;
+    }
+    final searchScope = evidenceTranscript != null
+        ? leadingWordsPrefix(text)
+        : text;
     _AgentMatch? selected;
     for (final agent in config.agentNames) {
       final match = RegExp(
         '(^|[^A-Za-z0-9_])(${RegExp.escape(agent)})(?=\$|[^A-Za-z0-9_])',
         caseSensitive: false,
-      ).firstMatch(text);
+      ).firstMatch(searchScope);
       if (match == null) {
-        continue;
-      }
-      if (evidenceTranscript != null &&
-          !_hasLeadingAttentionEvidence(evidenceTranscript)) {
         continue;
       }
       final nameStart = match.start + (match.group(1)?.length ?? 0);
@@ -458,11 +462,6 @@ final class VoiceWebSocketClient extends ChangeNotifier {
     }
     return AgentTranscriptRoute(agent: canonicalAgent, message: message);
   }
-
-  static bool _hasLeadingAttentionEvidence(String rawTranscript) => RegExp(
-    r'^\s*hey(?=$|[^A-Za-z0-9_])',
-    caseSensitive: false,
-  ).hasMatch(rawTranscript);
 
   Future<bool> sendTranscript(String transcript) async {
     final route = routeForTranscript(transcript);

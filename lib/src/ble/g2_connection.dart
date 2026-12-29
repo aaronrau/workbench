@@ -7,8 +7,10 @@ import 'package:flutter/services.dart';
 import '../audio/g2_audio_analysis_worker.dart';
 import '../protocol/g2_protocol.dart';
 import '../protocol/g2_display_text.dart';
+import '../protocol/g2_firmware.dart';
 import '../util/hex.dart';
 import 'ble_models.dart';
+import 'g2_audio_stream.dart';
 import 'g2_page_render_safety.dart';
 
 typedef G2GestureConsumer = bool Function(G2GestureEvent event);
@@ -73,6 +75,7 @@ final class G2Connection {
   Timer? _deviceHeartbeat;
   Timer? _audioWatchdog;
   Timer? _reconnectTimer;
+  bool _waitingForAdapter = false;
   Timer? _pageRestoreTimer;
   Timer? _inferredHoldAudioTimer;
   Timer? _pulseTimer;
@@ -83,6 +86,7 @@ final class G2Connection {
   String _lastPageContent = '';
   bool _memoDisplayActive = false;
   bool _fullPageTextActive = false;
+  G2TextSurface _fullPageTextSurface = G2TextSurface.plain;
   bool _fullPageTextIndicatorActive = false;
   int _fullPageTextPageIndex = 0;
   int _fullPageTextPageCount = 1;
@@ -93,8 +97,7 @@ final class G2Connection {
   String _memoDisplayStatus = '';
   List<String> _memoDisplayPages = const <String>[];
   int _memoDisplayPageIndex = 0;
-  Uint8List? _lastAudioPacket;
-  String? _activeAudioSource;
+  final _audioStream = G2AudioStream();
   DateTime? _lastAudioSummaryAt;
   int _audioSummaryBytes = 0;
   int _audioSummaryFrames = 0;
@@ -166,6 +169,8 @@ final class G2Connection {
   int audioActivityLevel = 0;
   int? lastLc3GlobalGain;
   int? batteryLevel;
+  G2Firmware? firmware;
+  int? _pendingInfoMagic;
   bool? batteryCharging;
   String pulseStatus = 'waiting for LC3 audio';
 
@@ -175,24 +180,39 @@ final class G2Connection {
   String? get leftMac => _target?.leftMac;
   String? get rightMac => _target?.rightMac;
 
+  static Future<bool> isBonded(String address) async =>
+      await _bondChannel
+          .invokeMethod<int>('bondState', {'address': address})
+          .timeout(const Duration(seconds: 2)) ==
+      12;
+
   Future<void> connect(G2PairCandidate target) async {
     if (!target.isComplete) {
       throw StateError('A G2 pair requires both the left and right lens.');
     }
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    final generation = ++_generation;
     _beginDisplayGeneration('connection');
     _target = target;
     _manualDisconnect = true;
+    _stopHeartbeats();
     await _teardownLinks();
+    if (generation != _generation) return;
     _resetPulseState();
     batteryLevel = null;
     batteryCharging = null;
     _lastPageContent = '';
     audioEnabled = false;
     _manualDisconnect = false;
-    final generation = ++_generation;
     state = LinkState.connecting;
     _onChanged();
-    _log('G2', 'Connecting both lenses for ${target.serialNumber}');
+    _log(
+      'G2',
+      target.fromBondCache
+          ? 'Connecting both lenses using saved bonds'
+          : 'Connecting both lenses',
+    );
 
     _left
       ..deviceId = target.left!.id
@@ -203,18 +223,37 @@ final class G2Connection {
 
     try {
       await _ensureAndroidBond(_right, generation);
+      if (generation != _generation) return;
       await _ensureAndroidBond(_left, generation);
+      if (generation != _generation) return;
       // Establish the control-side right lens first. Some Android Bluetooth
       // stacks serialize simultaneous LE connection establishment and let
       // the second G2 attempt expire with status 133. Connecting the pair in
       // a deterministic order avoids that race; protocol initialization still
       // starts only after both lenses are configured.
       await _connectLens(_right, generation);
+      if (generation != _generation || state != LinkState.connecting) return;
       await _connectLens(_left, generation);
-      if (generation != _generation) {
-        return;
-      }
+      if (generation != _generation || state != LinkState.connecting) return;
       await _initializeProtocol();
+      if (target.fromBondCache) {
+        // Android's bond table can outlive an active Hub connection. Require
+        // a fresh status reply or microphone data from this pair before use.
+        for (
+          var i = 0;
+          i < 30 && firmware == null && lastAudioAt == null;
+          i++
+        ) {
+          if (generation != _generation || state != LinkState.connecting) {
+            return;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+        if (firmware == null && lastAudioAt == null) {
+          throw StateError('Saved G2 did not respond.');
+        }
+      }
+      if (generation != _generation || state != LinkState.connecting) return;
       state = LinkState.connected;
       _onChanged();
       _log('G2', 'Both lenses initialized; protocol session is ready');
@@ -235,7 +274,7 @@ final class G2Connection {
     if (deviceId == null) {
       throw StateError('${lens.label} lens has no BLE id');
     }
-    final completer = Completer<void>();
+    final completer = lens.pendingSetup = Completer<void>();
     var configuring = false;
     final controlService = Uuid.parse(G2Ids.controlService);
     final audioService = Uuid.parse(G2Ids.audioService);
@@ -263,7 +302,7 @@ final class G2Connection {
                 if (!configuring) {
                   configuring = true;
                   unawaited(
-                    _configureLens(lens)
+                    _configureLens(lens, generation)
                         .then((_) {
                           if (!completer.isCompleted) {
                             completer.complete();
@@ -290,6 +329,7 @@ final class G2Connection {
             }
           },
           onError: (Object error, StackTrace stackTrace) {
+            if (generation != _generation) return;
             if (!completer.isCompleted) {
               completer.completeError(error, stackTrace);
             }
@@ -298,7 +338,7 @@ final class G2Connection {
             }
           },
         );
-    return completer.future;
+    return completer.future.timeout(const Duration(seconds: 25));
   }
 
   Future<void> _ensureAndroidBond(_Lens lens, int generation) async {
@@ -321,10 +361,12 @@ final class G2Connection {
     }
 
     var bondState = await readBondState();
+    if (generation != _generation) return;
     if (bondState == bondBonded) {
       _log('G2 pairing', '${lens.label} lens Android LE bond is ready');
       return;
     }
+    if (_target?.fromBondCache ?? false) throw G2PairingException(lens.label);
 
     final requested =
         await _bondChannel.invokeMethod<bool>('createBond', <String, Object>{
@@ -365,7 +407,7 @@ final class G2Connection {
     throw G2PairingException(lens.label);
   }
 
-  Future<void> _configureLens(_Lens lens) async {
+  Future<void> _configureLens(_Lens lens, int generation) async {
     final deviceId = lens.deviceId!;
     try {
       final mtu = await _ble.requestMtu(deviceId: deviceId, mtu: 247);
@@ -384,6 +426,7 @@ final class G2Connection {
       }
     }
 
+    if (generation != _generation) return;
     lens.write = QualifiedCharacteristic(
       serviceId: Uuid.parse(G2Ids.controlService),
       characteristicId: Uuid.parse(G2Ids.write),
@@ -403,10 +446,14 @@ final class G2Connection {
     lens.notifySubscription = _ble
         .subscribeToCharacteristic(notify)
         .listen(
-          (value) => _handleProtocolNotification(
-            Uint8List.fromList(value),
-            lens.side == G2Side.left ? 'L' : 'R',
-          ),
+          (value) {
+            if (generation == _generation) {
+              _handleProtocolNotification(
+                Uint8List.fromList(value),
+                lens.side == G2Side.left ? 'L' : 'R',
+              );
+            }
+          },
           onError: (Object error) {
             _log(
               'G2 ${lens.label}',
@@ -418,7 +465,11 @@ final class G2Connection {
     lens.audioSubscription = _ble
         .subscribeToCharacteristic(audio)
         .listen(
-          (value) => _handleAudio(Uint8List.fromList(value), lens.label),
+          (value) {
+            if (generation == _generation) {
+              _handleAudio(Uint8List.fromList(value), lens.label);
+            }
+          },
           onError: (Object error) {
             _log(
               'G2 ${lens.label}',
@@ -639,8 +690,9 @@ final class G2Connection {
     bool allowPageReplacement = true,
     int? maximumTextRows,
     String displayOwner = 'status',
+    G2TextSurface surface = G2TextSurface.plain,
   }) async {
-    content = sanitizeG2DisplayText(content);
+    content = sanitizeG2DisplayText(content, surface: surface);
     final nextFrame = G2PageRenderFrame.validate(
       content: content,
       showPageIndicator: showPageIndicator,
@@ -696,6 +748,7 @@ final class G2Connection {
     _visibleGestureTimer?.cancel();
     _visibleGestureTimer = null;
     _visibleGesturePageLabel = null;
+    _fullPageTextSurface = surface;
     _fullPageTextPageCount = nextFrame.pageCount;
     _fullPageTextPageIndex = nextFrame.pageIndex;
     _fullPageTextBorderWidth = nextFrame.borderWidth;
@@ -740,7 +793,7 @@ final class G2Connection {
         // lifecycle during a physical swipe and drop the G2 link.
         await _sendPayload(
           G2Ids.serviceEvenHub,
-          _protocol.updateText(content),
+          _protocol.updateText(content, surface: surface),
           reserveFlag: true,
           priority: AsyncWritePriority.high,
           shouldContinue: isCurrent,
@@ -813,6 +866,7 @@ final class G2Connection {
         G2Ids.serviceEvenHub,
         _protocol.createTextPage(
           content,
+          surface: _fullPageTextSurface,
           showPageIndicator: _fullPageTextIndicatorActive,
           pageIndex: _fullPageTextPageIndex,
           pageCount: _fullPageTextPageCount,
@@ -836,6 +890,7 @@ final class G2Connection {
       G2Ids.serviceEvenHub,
       _protocol.rebuildTextPage(
         content,
+        surface: _fullPageTextSurface,
         showPageIndicator: _fullPageTextIndicatorActive,
         pageIndex: _fullPageTextPageIndex,
         pageCount: _fullPageTextPageCount,
@@ -1490,6 +1545,7 @@ final class G2Connection {
     bool Function()? shouldContinue,
     void Function()? onCanceled,
   }) {
+    final generation = _generation;
     final characteristic = lens.write;
     if (characteristic == null) {
       throw StateError('${lens.label} write characteristic is unavailable');
@@ -1504,7 +1560,8 @@ final class G2Connection {
       ],
       priority: priority,
       interOperationDelay: const Duration(milliseconds: 8),
-      shouldContinue: shouldContinue,
+      shouldContinue: () =>
+          generation == _generation && (shouldContinue?.call() ?? true),
       onCanceled: onCanceled,
     );
   }
@@ -1518,7 +1575,8 @@ final class G2Connection {
     _log(
       'G2 $source RX',
       'service=0x${message.serviceId.toRadixString(16).padLeft(2, '0')} '
-          'crc=${message.crcValid ? 'ok' : 'bad'} ${hexOf(message.payload)}',
+          'crc=${message.crcValid ? 'ok' : 'bad'} '
+          '${message.serviceId == G2Ids.serviceG2Settings ? 'device info' : hexOf(message.payload)}',
       isError: !message.crcValid,
     );
 
@@ -1554,6 +1612,15 @@ final class G2Connection {
     }
 
     if (message.serviceId == G2Ids.serviceG2Settings) {
+      final versions = decodeG2Firmware(message, _pendingInfoMagic);
+      if (versions != null) {
+        _pendingInfoMagic = null;
+        if (versions.summary != firmware?.summary) {
+          firmware = versions;
+          _log('G2 firmware', versions.summary);
+          _onChanged();
+        }
+      }
       final battery = decodeG2BatteryStatus(message.payload);
       if (battery != null) {
         final changed =
@@ -2376,10 +2443,12 @@ final class G2Connection {
   }
 
   void _resetPulseState() {
+    _receiveAssembler.reset();
+    _pendingInfoMagic = null;
+    firmware = null;
     _pulseTimer?.cancel();
     _pulseTimer = null;
-    _lastAudioPacket = null;
-    _activeAudioSource = null;
+    _audioStream.reset();
     _lastAudioSummaryAt = null;
     _lastAudioRecoveryAt = null;
     _audioRecoveryInFlight = false;
@@ -2419,31 +2488,13 @@ final class G2Connection {
   }
 
   void _handleAudio(Uint8List raw, String source) {
-    // G2 microphone notifications use a two-byte transport envelope:
-    // 0xF1, packet sequence, then exactly 200 bytes of LC3. G2 uses 40-byte
-    // frames (10 ms at 16 kHz). Both lenses can publish the same microphone
-    // stream, so pin the session to whichever lens supplies the first valid
-    // packet instead of decoding duplicated audio at 2x real time.
-    final payload = raw.length >= 202 && raw[0] == 0xf1
-        ? Uint8List.sublistView(raw, 2, 202)
-        : raw;
-    final usable = (payload.length.clamp(0, 200) ~/ 40) * 40;
-    if (usable == 0) {
-      return;
-    }
-    _activeAudioSource ??= source;
-    if (_activeAudioSource != source) {
-      return;
-    }
-    final packet = Uint8List.fromList(payload.take(usable).toList());
-    if (_lastAudioPacket != null && _bytesEqual(_lastAudioPacket!, packet)) {
-      return;
-    }
-    _lastAudioPacket = packet;
+    final now = DateTime.now();
+    final packet = _audioStream.accept(raw, source, now);
+    if (packet == null) return;
     audioPackets++;
     audioBytes += packet.length;
     audioFrames += packet.length ~/ 40;
-    lastAudioAt = DateTime.now();
+    lastAudioAt = now;
     _onLc3Audio(packet);
     _audioAnalysisWorker.addPacket(packet);
     _schedulePulseUpdate();
@@ -2621,9 +2672,10 @@ final class G2Connection {
 
   void _startHeartbeats() {
     _stopHeartbeats();
+    final generation = _generation;
     _batteryHeartbeatCount = 0;
     Timer(const Duration(seconds: 1), () {
-      if (isConnected) {
+      if (generation == _generation && isConnected) {
         unawaited(_requestDeviceInfo(priority: AsyncWritePriority.low));
       }
     });
@@ -2677,9 +2729,11 @@ final class G2Connection {
   Future<void> _requestDeviceInfo({
     AsyncWritePriority priority = AsyncWritePriority.normal,
   }) {
+    final request = _protocol.deviceInfoRequest();
+    _pendingInfoMagic = ProtoReader(request).readFields()[2] as int;
     return _sendPayload(
       G2Ids.serviceG2Settings,
-      _protocol.deviceInfoRequest(),
+      request,
       reserveFlag: true,
       priority: priority,
     ).catchError((Object error) {
@@ -2745,8 +2799,26 @@ final class G2Connection {
     _scheduleReconnect();
   }
 
+  // Turning Bluetooth off drops both lenses. Wait for Android to report a
+  // usable radio before starting another bond check or connection attempt.
+  void handleAdapterStatus(BleStatus status) {
+    if (status == BleStatus.poweredOff) {
+      _waitingForAdapter = true;
+      _reconnectTimer?.cancel();
+      _reconnectTimer = null;
+    } else if (_waitingForAdapter && status == BleStatus.ready) {
+      _waitingForAdapter = false;
+      if (state == LinkState.reconnecting || state == LinkState.error) {
+        _scheduleReconnect();
+      }
+    }
+  }
+
   void _scheduleReconnect() {
-    if (_manualDisconnect || _target == null || _reconnectTimer != null) {
+    if (_manualDisconnect ||
+        _waitingForAdapter ||
+        _target == null ||
+        _reconnectTimer != null) {
       return;
     }
     _reconnectTimer = Timer(const Duration(seconds: 3), () {
@@ -2858,12 +2930,16 @@ final class _Lens {
   String? name;
   QualifiedCharacteristic? write;
   StreamSubscription<ConnectionStateUpdate>? connectionSubscription;
+  Completer<void>? pendingSetup;
   StreamSubscription<List<int>>? notifySubscription;
   StreamSubscription<List<int>>? audioSubscription;
 
   String get label => side == G2Side.left ? 'LEFT' : 'RIGHT';
 
   Future<void> cancel() async {
+    final pending = pendingSetup;
+    pendingSetup = null;
+    if (pending != null && !pending.isCompleted) pending.complete();
     final subscriptions = <StreamSubscription<dynamic>?>[
       notifySubscription,
       audioSubscription,

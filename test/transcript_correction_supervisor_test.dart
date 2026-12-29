@@ -990,6 +990,529 @@ void main() {
       contains('"reason":"no_wake_word"'),
     );
   });
+
+  test('extracts hey plus four trailing words cleanly', () {
+    expect(
+      extractLeadingWakeWindow(
+        'Hey flex, pull the latest changes and run all end-to-end checks now.',
+      ),
+      'Hey flex, pull the latest',
+    );
+    expect(
+      extractLeadingWakeWindow('  HEY, uh, Agent One, check the logs please'),
+      'HEY, uh, Agent One, check',
+    );
+    expect(
+      extractLeadingWakeWindow('Hey\nFlux\ncheck\nstatus\nnow\nlater'),
+      'Hey Flux check status now',
+    );
+    expect(extractLeadingWakeWindow('Hey Flux'), 'Hey Flux');
+    expect(extractLeadingWakeWindow('Hey'), isNull);
+    expect(extractLeadingWakeWindow('Hey... !!!'), isNull);
+    expect(extractLeadingWakeWindow('Please, hey Flux check status'), isNull);
+    expect(extractLeadingWakeWindow('Heyday Flux check status'), isNull);
+  });
+
+  test('fast-paths only direct leading exact command names after hey', () {
+    const terms = <String>['Hey Memo', 'Flux', 'Agent', 'Agent One', 'Wolf'];
+    expect(exactDirectWakeTerm('Hey Flux, pull the latest', terms), 'Flux');
+    expect(
+      exactDirectWakeTerm('Hey, Agent One, check the', terms),
+      'Agent One',
+    );
+    expect(
+      exactDirectWakeTerm('Hey Memo, capture this note', terms),
+      'Hey Memo',
+    );
+    expect(
+      exactDirectWakeTerm('Hey, uh, Flux, pull the', terms),
+      isNull,
+      reason: 'Filler words defer to the lightweight Stage 1 wake check.',
+    );
+    expect(
+      exactDirectWakeTerm('Hey, I saw a wolf', terms),
+      isNull,
+      reason: 'Ordinary prose mentioning a name later must not fast-path.',
+    );
+    expect(exactDirectWakeTerm('Hey flex, pull the latest', terms), isNull);
+  });
+
+  test(
+    'runs lightweight wake check on hey + 4 words and skips full LLM when unmatched',
+    () async {
+      final uncorrected = Completer<(String, String)>();
+      final wakeClient = _TwoStageGemmaClient(wakeResponse: 'NONE');
+      final supervisor = TranscriptCorrectionSupervisor(
+        speechPath: speech.path,
+        configStore: configStore,
+        modelStore: modelStore,
+        client: wakeClient,
+        targetConnectedProvider: (_) => true,
+        onCorrected: (_) {
+          fail('Unmatched casual hey conversation must not run full Gemma.');
+        },
+        onUncorrected: (_, transcript, reason) {
+          uncorrected.complete((transcript, reason));
+        },
+        onStatus: (_, {isError = false}) {},
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+      const longConversation =
+          'Hey everyone, let us talk about lunch plans and mention Flux way '
+          'later after many ordinary conversational words in this session.';
+      final raw = File('${speech.path}/casual-hey.raw.txt')
+        ..writeAsStringSync('$longConversation\n');
+
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'casual-hey',
+          rawPath: raw.path,
+          sttModel: 'cohere-transcribe-2-nano',
+          sttProvider: 'cpu',
+          audioMs: 12000,
+          sttDecodeMs: 150,
+          sttTotalMs: 180,
+          queuedAt: DateTime.now().toUtc(),
+          correctionTerms: const <String>['Hey Memo', 'Flux', 'Pike'],
+          routeWhenCorrected: true,
+          requireWakeMatch: true,
+          liveTranscript: longConversation,
+        ),
+      );
+
+      final result = await uncorrected.future.timeout(
+        const Duration(seconds: 5),
+      );
+      expect(result.$1, longConversation);
+      expect(result.$2, 'wake_no_match');
+      expect(wakeClient.requests, hasLength(1));
+      expect(wakeClient.requests.single.task, GemmaTextTask.wakeMatch);
+      expect(
+        wakeClient.requests.single.transcript,
+        'Hey everyone, let us talk',
+      );
+      expect(
+        File('${speech.path}/casual-hey.corrected.txt').existsSync(),
+        isFalse,
+      );
+      expect(
+        File(
+          '${speech.path}/casual-hey.correction-skipped.json',
+        ).readAsStringSync(),
+        contains('"reason":"wake_no_match"'),
+      );
+    },
+  );
+
+  test(
+    'runs Stage 1 wake check on hey + 4 words and then full Gemma on entire conversation when matched',
+    () async {
+      final completed = Completer<CorrectedTranscriptResult>();
+      final wakeClient = _TwoStageGemmaClient(
+        wakeResponse: 'Flux',
+        fullResponse:
+            'Flux, pull the latest changes and verify every synthetic suite.',
+      );
+      final supervisor = TranscriptCorrectionSupervisor(
+        speechPath: speech.path,
+        configStore: configStore,
+        modelStore: modelStore,
+        client: wakeClient,
+        targetConnectedProvider: (target) => target == 'Flux',
+        onCorrected: completed.complete,
+        onUncorrected: (_, _, reason) {
+          fail('Matched connected wake command should complete: $reason');
+        },
+        onStatus: (_, {isError = false}) {},
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+      const longCommand =
+          'Hey flex, pull the ladies changes and verify every synthetic suite.';
+      final raw = File('${speech.path}/matched-hey.raw.txt')
+        ..writeAsStringSync('$longCommand\n');
+
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'matched-hey',
+          rawPath: raw.path,
+          sttModel: 'cohere-transcribe-2-nano',
+          sttProvider: 'cpu',
+          audioMs: 8000,
+          sttDecodeMs: 120,
+          sttTotalMs: 150,
+          queuedAt: DateTime.now().toUtc(),
+          correctionTerms: const <String>['Hey Memo', 'Flux', 'Pike'],
+          routeWhenCorrected: true,
+          requireWakeMatch: true,
+          liveTranscript: longCommand,
+        ),
+      );
+
+      final result = await completed.future.timeout(const Duration(seconds: 5));
+      expect(wakeClient.requests, hasLength(2));
+      expect(wakeClient.requests[0].task, GemmaTextTask.wakeMatch);
+      expect(wakeClient.requests[0].transcript, 'Hey flex, pull the ladies');
+      expect(wakeClient.requests[1].task, GemmaTextTask.transcriptCorrection);
+      expect(wakeClient.requests[1].transcript, longCommand);
+      expect(
+        result.correctedText,
+        'Flux, pull the latest changes and verify every synthetic suite.',
+      );
+      expect(
+        File('${speech.path}/matched-hey.transcript.json').readAsStringSync(),
+        contains('"wakeCheckMs":'),
+      );
+    },
+  );
+
+  test(
+    'skips full Gemma correction when Stage 1 matches a disconnected agent',
+    () async {
+      final uncorrected = Completer<String>();
+      final wakeClient = _TwoStageGemmaClient(wakeResponse: 'Pike');
+      final supervisor = TranscriptCorrectionSupervisor(
+        speechPath: speech.path,
+        configStore: configStore,
+        modelStore: modelStore,
+        client: wakeClient,
+        targetConnectedProvider: (target) => target == 'Flux',
+        onCorrected: (_) {
+          fail('Disconnected target must not run full Gemma correction.');
+        },
+        onUncorrected: (_, _, reason) => uncorrected.complete(reason),
+        onStatus: (_, {isError = false}) {},
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+      const command =
+          'Hey pipe, inspect the logs and summarize the full build output.';
+      final raw = File('${speech.path}/disconnected-alias.raw.txt')
+        ..writeAsStringSync('$command\n');
+
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'disconnected-alias',
+          rawPath: raw.path,
+          sttModel: 'cohere-transcribe-2-nano',
+          sttProvider: 'cpu',
+          audioMs: 6000,
+          sttDecodeMs: 100,
+          sttTotalMs: 120,
+          queuedAt: DateTime.now().toUtc(),
+          correctionTerms: const <String>['Hey Memo', 'Flux', 'Pike'],
+          routeWhenCorrected: true,
+          requireWakeMatch: true,
+          liveTranscript: command,
+        ),
+      );
+
+      expect(
+        await uncorrected.future.timeout(const Duration(seconds: 5)),
+        'agent_disconnected',
+      );
+      expect(wakeClient.requests, hasLength(1));
+      expect(wakeClient.requests.single.task, GemmaTextTask.wakeMatch);
+      expect(
+        File('${speech.path}/disconnected-alias.corrected.txt').existsSync(),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'fast-paths direct exact agent match with one Gemma call when connected and zero calls when disconnected',
+    () async {
+      final wakeClient = _TwoStageGemmaClient(
+        fullResponse: 'Flux, pull the latest changes.',
+      );
+      var fluxConnected = false;
+      final skipped = Completer<String>();
+      final completed = Completer<CorrectedTranscriptResult>();
+      final supervisor = TranscriptCorrectionSupervisor(
+        speechPath: speech.path,
+        configStore: configStore,
+        modelStore: modelStore,
+        client: wakeClient,
+        targetConnectedProvider: (target) => target == 'Flux' && fluxConnected,
+        onCorrected: completed.complete,
+        onUncorrected: (_, _, reason) => skipped.complete(reason),
+        onStatus: (_, {isError = false}) {},
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+
+      final offlineRaw = File('${speech.path}/direct-offline.raw.txt')
+        ..writeAsStringSync('Hey Flux, pull the latest changes.\n');
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'direct-offline',
+          rawPath: offlineRaw.path,
+          sttModel: 'cohere-transcribe-2-nano',
+          sttProvider: 'cpu',
+          audioMs: 4000,
+          sttDecodeMs: 80,
+          sttTotalMs: 100,
+          queuedAt: DateTime.now().toUtc(),
+          correctionTerms: const <String>['Hey Memo', 'Flux'],
+          routeWhenCorrected: true,
+          requireWakeMatch: true,
+          liveTranscript: 'Hey Flux, pull the latest changes.',
+        ),
+      );
+      expect(
+        await skipped.future.timeout(const Duration(seconds: 5)),
+        'agent_disconnected',
+      );
+      expect(wakeClient.requests, isEmpty);
+
+      fluxConnected = true;
+      final onlineRaw = File('${speech.path}/direct-online.raw.txt')
+        ..writeAsStringSync('Hey Flux, pull the latest changes.\n');
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'direct-online',
+          rawPath: onlineRaw.path,
+          sttModel: 'cohere-transcribe-2-nano',
+          sttProvider: 'cpu',
+          audioMs: 4000,
+          sttDecodeMs: 80,
+          sttTotalMs: 100,
+          queuedAt: DateTime.now().toUtc(),
+          correctionTerms: const <String>['Hey Memo', 'Flux'],
+          routeWhenCorrected: true,
+          requireWakeMatch: true,
+          liveTranscript: 'Hey Flux, pull the latest changes.',
+        ),
+      );
+      final result = await completed.future.timeout(const Duration(seconds: 5));
+      expect(result.correctedText, 'Flux, pull the latest changes.');
+      expect(wakeClient.requests, hasLength(1));
+      expect(
+        wakeClient.requests.single.task,
+        GemmaTextTask.transcriptCorrection,
+      );
+    },
+  );
+
+  test(
+    'skips both Gemma passes when every configured agent is disconnected and transcript is not a memo',
+    () async {
+      final uncorrected = Completer<String>();
+      final wakeClient = _TwoStageGemmaClient(wakeResponse: 'Flux');
+      final supervisor = TranscriptCorrectionSupervisor(
+        speechPath: speech.path,
+        configStore: configStore,
+        modelStore: modelStore,
+        client: wakeClient,
+        targetConnectedProvider: (target) => target == 'Hey Memo',
+        onCorrected: (_) {
+          fail('No Gemma call should run when no target is reachable.');
+        },
+        onUncorrected: (_, _, reason) => uncorrected.complete(reason),
+        onStatus: (_, {isError = false}) {},
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+      final raw = File('${speech.path}/all-offline.raw.txt')
+        ..writeAsStringSync('Hey flex, run the checks when ready.\n');
+
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'all-offline',
+          rawPath: raw.path,
+          sttModel: 'cohere-transcribe-2-nano',
+          sttProvider: 'cpu',
+          audioMs: 4000,
+          sttDecodeMs: 80,
+          sttTotalMs: 100,
+          queuedAt: DateTime.now().toUtc(),
+          correctionTerms: const <String>['Hey Memo', 'Flux', 'Pike'],
+          routeWhenCorrected: true,
+          requireWakeMatch: true,
+          liveTranscript: 'Hey flex, run the checks when ready.',
+        ),
+      );
+
+      expect(
+        await uncorrected.future.timeout(const Duration(seconds: 5)),
+        'agent_disconnected',
+      );
+      expect(wakeClient.requests, isEmpty);
+    },
+  );
+
+  test(
+    'keeps offline Hey Memo acoustic variants working when agent servers are disconnected',
+    () async {
+      final completed = Completer<CorrectedTranscriptResult>();
+      final wakeClient = _TwoStageGemmaClient(
+        wakeResponse: 'Hey Memo',
+        fullResponse: 'Hey Memo, remember to inspect the synthetic logs.',
+      );
+      final supervisor = TranscriptCorrectionSupervisor(
+        speechPath: speech.path,
+        configStore: configStore,
+        modelStore: modelStore,
+        client: wakeClient,
+        targetConnectedProvider: (target) => target == 'Hey Memo',
+        onCorrected: completed.complete,
+        onUncorrected: (_, _, reason) {
+          fail('Offline memo should stay eligible: $reason');
+        },
+        onStatus: (_, {isError = false}) {},
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+      const utterance = 'Hey me mo, remember to inspect the synthetic logs.';
+      final raw = File('${speech.path}/offline-memo.raw.txt')
+        ..writeAsStringSync('$utterance\n');
+
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'offline-memo',
+          rawPath: raw.path,
+          sttModel: 'cohere-transcribe-2-nano',
+          sttProvider: 'cpu',
+          audioMs: 4000,
+          sttDecodeMs: 80,
+          sttTotalMs: 100,
+          queuedAt: DateTime.now().toUtc(),
+          correctionTerms: const <String>['Hey Memo', 'Flux'],
+          routeWhenCorrected: true,
+          requireWakeMatch: true,
+          liveTranscript: utterance,
+        ),
+      );
+
+      final result = await completed.future.timeout(const Duration(seconds: 5));
+      expect(
+        result.correctedText,
+        'Hey Memo, remember to inspect the synthetic logs.',
+      );
+      expect(wakeClient.requests, hasLength(2));
+      expect(wakeClient.requests[0].task, GemmaTextTask.wakeMatch);
+      expect(wakeClient.requests[1].task, GemmaTextTask.transcriptCorrection);
+    },
+  );
+
+  test('rejects hallucinated Hey Memo match without memo wake evidence', () {
+    expect(
+      TranscriptCorrectionSupervisor.parseWakeMatchResult(
+        'Hey Memo',
+        const <String>['Hey Memo', 'Flux'],
+        rawWindow: 'Hey guys, check this out',
+      ),
+      isNull,
+    );
+    expect(
+      TranscriptCorrectionSupervisor.parseWakeMatchResult(
+        'None of Flux or Pike matched.',
+        const <String>['Flux', 'Pike'],
+        rawWindow: 'Hey guys, check this out',
+      ),
+      isNull,
+    );
+    expect(
+      TranscriptCorrectionSupervisor.parseWakeMatchResult(
+        '"Flux."',
+        const <String>['Flux', 'Pike'],
+        rawWindow: 'Hey flex, pull the latest',
+      ),
+      'Flux',
+    );
+  });
+
+  test('detects Chinese, Japanese, and Cantonese translation eligibility', () {
+    expect(resolveTranslationSourceLanguage('开放时间早上九点至下午五点。'), 'zh');
+    expect(
+      resolveTranslationSourceLanguage('うちの中学は弁当制で、持っていけない場合は50円の学校販売のパンを買う。'),
+      'ja',
+    );
+    expect(
+      resolveTranslationSourceLanguage(
+        '呢几个字都表达唔到我想讲嘅意思。',
+        detectedLanguage: '<|yue|>',
+      ),
+      'yue',
+    );
+    expect(
+      needsEnglishTranslation('The tribal chieftain called for the boy.'),
+      isFalse,
+    );
+    expect(
+      needsEnglishTranslation(
+        'The tribal chieftain called for the boy.',
+        detectedLanguage: '<|en|>',
+      ),
+      isFalse,
+    );
+  });
+
+  test(
+    'translates Chinese and Japanese VAD transcripts via translate_to_en without agent routing',
+    () async {
+      final completed = Completer<CorrectedTranscriptResult>();
+      final translateClient = _TwoStageGemmaClient(
+        fullResponse: '"Opening hours are 9:00 AM to 5:00 PM."',
+      );
+      final supervisor = TranscriptCorrectionSupervisor(
+        speechPath: speech.path,
+        configStore: configStore,
+        modelStore: modelStore,
+        client: translateClient,
+        onCorrected: completed.complete,
+        onUncorrected: (_, _, reason) {
+          fail('Translation job should complete cleanly: $reason');
+        },
+        onStatus: (_, {isError = false}) {},
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+      const zhText = '开放时间早上九点至下午五点。';
+      final raw = File('${speech.path}/zh-turn.raw.txt')
+        ..writeAsStringSync('$zhText\n');
+
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'zh-turn',
+          rawPath: raw.path,
+          sttModel: 'sense-voice-small',
+          sttProvider: 'cpu',
+          audioMs: 5592,
+          sttDecodeMs: 148,
+          sttTotalMs: 155,
+          queuedAt: DateTime.now().toUtc(),
+          routeWhenCorrected: false,
+          task: GemmaTextTask.translateToEn,
+          sourceLanguage: 'zh',
+          liveTranscript: zhText,
+        ),
+      );
+
+      final result = await completed.future.timeout(const Duration(seconds: 5));
+      expect(result.isTranslation, isTrue);
+      expect(result.routeWhenCorrected, isFalse);
+      expect(result.sourceLanguage, 'zh');
+      expect(result.originalText, zhText);
+      expect(result.correctedText, 'Opening hours are 9:00 AM to 5:00 PM.');
+      expect(translateClient.requests, hasLength(1));
+      expect(translateClient.requests.single.task, GemmaTextTask.translateToEn);
+      expect(
+        File('${speech.path}/zh-turn.raw.txt').readAsStringSync().trim(),
+        zhText,
+      );
+      expect(
+        File('${speech.path}/zh-turn.corrected.txt').readAsStringSync().trim(),
+        'Opening hours are 9:00 AM to 5:00 PM.',
+      );
+      expect(
+        File('${speech.path}/zh-turn.transcript.json').readAsStringSync(),
+        contains('"task":"translate_to_en"'),
+      );
+    },
+  );
 }
 
 Future<void> _waitFor(bool Function() condition) async {
@@ -1174,6 +1697,41 @@ final class _RestartingGemmaClient implements GemmaCorrectionClient {
       timeToFirstTokenMs: 20,
       prefillTokensPerSecond: 100,
       decodeTokensPerSecond: 20,
+    );
+  }
+
+  @override
+  Future<void> releaseEngine() async {}
+}
+
+final class _TwoStageGemmaClient implements GemmaCorrectionClient {
+  _TwoStageGemmaClient({this.wakeResponse = 'NONE', this.fullResponse});
+
+  final String wakeResponse;
+  final String? fullResponse;
+  final List<GemmaCorrectionRequest> requests = <GemmaCorrectionRequest>[];
+
+  @override
+  Future<void> prepareEngine({
+    required String modelPath,
+    required String modelId,
+  }) async {}
+
+  @override
+  Future<GemmaCorrectionResult> correct(GemmaCorrectionRequest request) async {
+    requests.add(request);
+    final text = request.task == GemmaTextTask.wakeMatch
+        ? wakeResponse
+        : (fullResponse ?? request.transcript);
+    return GemmaCorrectionResult(
+      correctedText: text,
+      provider: 'gpu',
+      engineLoadMs: 0,
+      inferenceMs: request.task == GemmaTextTask.wakeMatch ? 20 : 80,
+      totalMs: request.task == GemmaTextTask.wakeMatch ? 25 : 90,
+      timeToFirstTokenMs: 10,
+      prefillTokensPerSecond: 150,
+      decodeTokensPerSecond: 30,
     );
   }
 

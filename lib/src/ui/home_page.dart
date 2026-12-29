@@ -121,8 +121,14 @@ final class _HomePageState extends State<HomePage> {
       return;
     }
 
+    const bluetoothHint = 'Turn on Bluetooth, then tap Connect devices.';
+    if (controller.bluetoothOff) {
+      _showConnectionHint(bluetoothHint);
+      return;
+    }
     await controller.startScan(duration: const Duration(seconds: 8));
     for (var attempt = 0; attempt < 40; attempt++) {
+      if (!controller.scanning || controller.bluetoothOff) break;
       final hasG2 = controller.g2Candidates.any((pair) => pair.isComplete);
       if (hasG2 && controller.r1Candidates.isNotEmpty) {
         break;
@@ -130,19 +136,46 @@ final class _HomePageState extends State<HomePage> {
       await Future<void>.delayed(const Duration(milliseconds: 200));
     }
     await controller.stopScan();
-
-    final pair = controller.g2Candidates
-        .where((candidate) => candidate.isComplete)
-        .firstOrNull;
-    if (pair == null) {
-      throw StateError('No complete G2 pair found.');
+    if (!mounted) return;
+    if (controller.bluetoothOff) {
+      _showConnectionHint(bluetoothHint);
+      return;
     }
-    await controller.connectG2(pair);
+
+    final pair = await controller.pairAfterScan();
+    if (!mounted) return;
+    if (pair == null) {
+      final reason = controller.g2Candidates.isEmpty
+          ? 'G2 not found.'
+          : 'Could not find both G2 lenses.';
+      _showConnectionHint(
+        '$reason Wake the glasses, close the Even app and try again.',
+      );
+      return;
+    }
+    try {
+      await controller.connectG2(pair);
+    } on Object {
+      if (!pair.fromBondCache) rethrow;
+      await controller.disconnectG2();
+      if (mounted) {
+        _showConnectionHint(
+          'Saved G2 unavailable. Wake the glasses, close the Even app and retry.',
+        );
+      }
+      return;
+    }
 
     final ring = controller.r1Candidates.firstOrNull;
     if (ring != null) {
       await controller.connectR1(ring);
     }
+  }
+
+  void _showConnectionHint(String message) {
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
   }
 
   @override
@@ -326,12 +359,14 @@ final class _HomePageState extends State<HomePage> {
   Widget _buildConnectionsCard() {
     final g2 = controller.g2;
     final transcript = controller.lastTranscript?.trim();
-    final g2Status = switch (g2.state) {
-      LinkState.connected => 'Connected',
-      LinkState.connecting || LinkState.reconnecting => 'Connecting',
-      LinkState.error => 'Error',
-      LinkState.disconnected => 'Off',
-    };
+    final g2Status = controller.bluetoothOff
+        ? 'Bluetooth off'
+        : switch (g2.state) {
+            LinkState.connected => 'Connected',
+            LinkState.connecting || LinkState.reconnecting => 'Connecting',
+            LinkState.error => 'Error',
+            LinkState.disconnected => 'Off',
+          };
     final r1Connected =
         g2.isConnected && g2.lastR1ViaG2EventAt != null ||
         g2.isConnected &&
@@ -525,6 +560,9 @@ final class _HomePageState extends State<HomePage> {
         onSendAgentMessage: controller.sendDirectAgentMessage,
         savedTranscriptDeliveryState: controller.savedTranscriptDeliveryState,
         onSendSavedTranscript: controller.sendSavedTranscript,
+        conversationTurnDeliveryState: controller.conversationTurnDeliveryState,
+        conversationTurnCorrectedText: controller.conversationTurnCorrectedText,
+        onSendConversationTurn: controller.sendConversationTurn,
         onDeleteQueuedAgentMessage: controller.deleteQueuedAgentMessage,
         onTabChanged: (tab) {
           final messagesSelected = tab == HomeHistoryTab.messages;
@@ -928,6 +966,11 @@ final class _HomePageState extends State<HomePage> {
           children: <Widget>[
             Text('Diagnostics', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 10),
+            if (g2.isConnected)
+              Text(
+                g2.firmware?.summary ?? 'G2 firmware unavailable',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
             Text('Hub page: ${g2.pageSessionStatus}'),
             Text('R1: ${g2.ringLinkStatus ?? 'waiting for Tri-Sync activity'}'),
             Text(
@@ -1005,10 +1048,12 @@ final class _HomePageState extends State<HomePage> {
             IgnorePointer(
               child: Row(
                 children: <Widget>[
-                  FilledButton.icon(
-                    onPressed: () {},
-                    icon: const Icon(Icons.bluetooth_searching),
-                    label: const Text('Connect devices'),
+                  Flexible(
+                    child: FilledButton.icon(
+                      onPressed: () {},
+                      icon: const Icon(Icons.bluetooth_searching),
+                      label: const Text('Connect devices'),
+                    ),
                   ),
                   const SizedBox(width: 8),
                   MicrophoneToggle(

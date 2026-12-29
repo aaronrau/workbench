@@ -118,4 +118,31 @@ void main() {
     ).rename('${inbox.path}/decoder.onnx.part');
     await expectLater(prepare(), throwsStateError);
   });
+
+  test('imports verified SenseVoice files from the release inbox', () async {
+    final svModel = SpeechModelDefinition(
+      id: 'test-sensevoice',
+      displayName: 'Test SenseVoice',
+      architecture: SpeechModelArchitecture.senseVoice,
+      modelFile: 'model.int8.onnx',
+      modelSha256: sha256.convert(utf8.encode('sv model')).toString(),
+      tokensFile: 'tokens.txt',
+      tokensSha256: sha256.convert(utf8.encode('sv tokens')).toString(),
+    );
+    final svInbox = await Directory(
+      '${inbox.parent.path}/${svModel.id}',
+    ).create(recursive: true);
+    await File('${svInbox.path}/model.int8.onnx').writeAsString('sv model');
+    await File('${svInbox.path}/tokens.txt').writeAsString('sv tokens');
+
+    final paths = await store.prepareTranscriptionModel(
+      definition: svModel,
+      onStatus: (_) {},
+    );
+    expect(paths.toMessage()['architecture'], 'senseVoice');
+    expect(paths.model, startsWith('${root.path}/private/'));
+    expect(await File(paths.model!).exists(), isTrue);
+    expect(await File(paths.tokens).exists(), isTrue);
+    expect(await svInbox.list().isEmpty, isTrue);
+  });
 }

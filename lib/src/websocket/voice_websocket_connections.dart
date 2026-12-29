@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
+import '../audio/transcript_correction_supervisor.dart';
 import 'voice_websocket_client.dart';
 import 'voice_websocket_config.dart';
 
@@ -110,6 +111,20 @@ final class VoiceWebSocketConnections extends ChangeNotifier {
               VoiceWebSocketStatus.disconnected;
   }
 
+  bool get hasReadyEndpoint => _connections.values.any(
+    (managed) => !managed.startupFailed && managed.client.isReady,
+  );
+
+  bool isEndpointReady(String endpointId) {
+    final managed = _connections[endpointId];
+    return managed != null && !managed.startupFailed && managed.client.isReady;
+  }
+
+  bool isAgentConnected(String agent) {
+    final target = config.targetForAgent(agent);
+    return target != null && isEndpointReady(target.endpointId);
+  }
+
   Future<void> initialize() async {
     if (_initialized || _disposed) {
       return;
@@ -179,15 +194,20 @@ final class VoiceWebSocketConnections extends ChangeNotifier {
     if (text.isEmpty) {
       return null;
     }
+    if (evidenceTranscript != null &&
+        extractLeadingWakeWindow(evidenceTranscript) == null) {
+      return null;
+    }
+    final searchScope = evidenceTranscript != null
+        ? leadingWordsPrefix(text)
+        : text;
     _AgentMatch? selected;
     for (final target in config.agentTargets) {
       final match = RegExp(
         '(^|[^A-Za-z0-9_])(${RegExp.escape(target.agentName)})(?=\$|[^A-Za-z0-9_])',
         caseSensitive: false,
-      ).firstMatch(text);
-      if (match == null ||
-          evidenceTranscript != null &&
-              !_hasLeadingAttentionEvidence(evidenceTranscript)) {
+      ).firstMatch(searchScope);
+      if (match == null) {
         continue;
       }
       final nameStart = match.start + (match.group(1)?.length ?? 0);
@@ -455,11 +475,6 @@ final class VoiceWebSocketConnections extends ChangeNotifier {
       notifyListeners();
     }
   }
-
-  static bool _hasLeadingAttentionEvidence(String rawTranscript) => RegExp(
-    r'^\s*hey(?=$|[^A-Za-z0-9_])',
-    caseSensitive: false,
-  ).hasMatch(rawTranscript);
 
   void _requireInitialized() {
     if (!_initialized || _disposed) {

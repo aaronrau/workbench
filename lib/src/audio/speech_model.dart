@@ -1,6 +1,12 @@
 import 'dart:ffi' show Abi;
 
-enum SpeechModelArchitecture { whisper, nemoCtc, transducer, cohereTranscribe }
+enum SpeechModelArchitecture {
+  whisper,
+  nemoCtc,
+  transducer,
+  cohereTranscribe,
+  senseVoice,
+}
 
 final class SpeechModelDefinition {
   const SpeechModelDefinition({
@@ -41,7 +47,8 @@ final class SpeechModelDefinition {
       abi == Abi.androidArm64;
 
   List<String> providersFor(List<String> candidates) =>
-      architecture == SpeechModelArchitecture.cohereTranscribe
+      architecture == SpeechModelArchitecture.cohereTranscribe ||
+          architecture == SpeechModelArchitecture.senseVoice
       ? const ['cpu']
       : candidates;
 }
@@ -107,8 +114,21 @@ const cohereTranscribe2NanoModel = SpeechModelDefinition(
       '21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899',
 );
 
+const senseVoiceSmallModel = SpeechModelDefinition(
+  id: 'sense-voice-small',
+  displayName: 'SenseVoice Small (EN/ZH/JA)',
+  architecture: SpeechModelArchitecture.senseVoice,
+  modelFile: 'model.int8.onnx',
+  modelSha256:
+      'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51',
+  tokensFile: 'tokens.txt',
+  tokensSha256:
+      'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc',
+);
+
 const availableSpeechModels = <SpeechModelDefinition>[
   cohereTranscribe2NanoModel,
+  senseVoiceSmallModel,
   parakeet06bModel,
   parakeet110mModel,
   tinyWhisperModel,
@@ -144,6 +164,9 @@ SpeechModelDefinition? speechModelForId(String? id) {
     'parakeet-110m' || 'parakeet110m' || '110m' => parakeet110mModel,
     'parakeet-0.6b' || 'parakeet-06b' || '0.6b' => parakeet06bModel,
     'cohere-transcribe-2-nano' => cohereTranscribe2NanoModel,
+    'sense-voice-small' ||
+    'sensevoice-small' ||
+    'sensevoice' => senseVoiceSmallModel,
     _ => null,
   };
 }

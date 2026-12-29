@@ -26,6 +26,7 @@ final class TranscriptionResult {
     required this.totalMs,
     required this.queuedAt,
     required this.routeEligible,
+    this.detectedLanguage,
   });
 
   final String segmentId;
@@ -38,6 +39,7 @@ final class TranscriptionResult {
   final int totalMs;
   final DateTime queuedAt;
   final bool routeEligible;
+  final String? detectedLanguage;
 }
 
 final class TranscriptionRecoveryTracker {
@@ -255,13 +257,18 @@ final class TranscriptionSupervisor {
         _jobRetryAttempts.remove(id);
         _pending.remove(id);
         _persistPending();
+        final detectedLanguage = (event['detectedLanguage'] as String?)?.trim();
+        final languageSuffix =
+            detectedLanguage == null || detectedLanguage.isEmpty
+            ? ''
+            : ' lang=$detectedLanguage';
         onStatus('[WorkBench][Transcript][FINAL] segment=$id text=$text');
         onStatus(
           '[WorkBench][Transcription] state=completed segment=$id '
           'model=${event['model']} provider=${event['provider']} '
           'audio_ms=${event['audioMs']} '
           'decode_ms=${event['decodeMs']} windows=${event['windows']} '
-          'total_ms=$totalMs',
+          'total_ms=$totalMs$languageSuffix',
         );
         onTranscript(
           TranscriptionResult(
@@ -275,6 +282,10 @@ final class TranscriptionSupervisor {
             totalMs: totalMs,
             queuedAt: queuedAt,
             routeEligible: routeEligible,
+            detectedLanguage:
+                detectedLanguage == null || detectedLanguage.isEmpty
+                ? null
+                : detectedLanguage,
           ),
         );
         _dispatchNext();
@@ -523,6 +534,17 @@ void _transcriptionWorker(Map<String, Object> bootstrap) {
         numThreads: 2,
         provider: provider,
       ),
+      'senseVoice' => sherpa.OfflineModelConfig(
+        senseVoice: sherpa.OfflineSenseVoiceModelConfig(
+          model: modelPath,
+          language: 'auto',
+          useInverseTextNormalization: true,
+        ),
+        tokens: tokens,
+        numThreads: provider == 'cpu' ? 4 : 1,
+        debug: false,
+        provider: provider,
+      ),
       'whisper' => sherpa.OfflineModelConfig(
         whisper: sherpa.OfflineWhisperModelConfig(
           encoder: encoder,
@@ -658,6 +680,7 @@ void _transcriptionWorker(Map<String, Object> bootstrap) {
               sampleRate: wave.sampleRate,
             );
             final windowTranscripts = <String>[];
+            final windowLanguages = <String>[];
             for (final window in windows) {
               final stream = recognizer!.createStream();
               try {
@@ -670,15 +693,19 @@ void _transcriptionWorker(Map<String, Object> bootstrap) {
                   sampleRate: wave.sampleRate,
                 );
                 recognizer!.decode(stream);
-                windowTranscripts.add(
-                  recognizer!.getResult(stream).text.trim(),
-                );
+                final decoded = recognizer!.getResult(stream);
+                windowTranscripts.add(decoded.text.trim());
+                final normalizedLang = _normalizeSherpaLanguage(decoded.lang);
+                if (normalizedLang != null) {
+                  windowLanguages.add(normalizedLang);
+                }
               } finally {
                 stream.free();
               }
             }
             stopwatch.stop();
             final text = mergeTranscriptionWindows(windowTranscripts);
+            final detectedLanguage = _selectDetectedLanguage(windowLanguages);
             final audioMs = wave.samples.length * 1000 ~/ wave.sampleRate;
             final transcriptPath = _transcriptPathForAudio(path);
             final partial = File('$transcriptPath.part');
@@ -690,7 +717,7 @@ void _transcriptionWorker(Map<String, Object> bootstrap) {
             partial.renameSync(transcriptPath);
             final jsonl = File('${File(path).parent.path}/transcripts.jsonl');
             jsonl.writeAsStringSync(
-              '${jsonEncode(<String, Object>{'segment': id, 'audio': path, 'text': text, 'model': modelId, 'provider': selectedProvider, 'audioMs': audioMs, 'decodeMs': stopwatch.elapsedMilliseconds, 'completedAt': DateTime.now().toUtc().toIso8601String()})}\n',
+              '${jsonEncode(<String, Object>{'segment': id, 'audio': path, 'text': text, 'model': modelId, 'provider': selectedProvider, 'lang': ?detectedLanguage, 'audioMs': audioMs, 'decodeMs': stopwatch.elapsedMilliseconds, 'completedAt': DateTime.now().toUtc().toIso8601String()})}\n',
               mode: FileMode.append,
               flush: true,
             );
@@ -700,6 +727,7 @@ void _transcriptionWorker(Map<String, Object> bootstrap) {
               'text': text,
               'model': modelId,
               'provider': selectedProvider,
+              'detectedLanguage': ?detectedLanguage,
               'audioMs': audioMs,
               'decodeMs': stopwatch.elapsedMilliseconds,
               'windows': windows.length,
@@ -734,4 +762,29 @@ void _transcriptionWorker(Map<String, Object> bootstrap) {
     events.send(<String, Object>{'type': 'fatal', 'error': '$error'});
     rethrow;
   }
+}
+
+String? _normalizeSherpaLanguage(String raw) {
+  final cleaned = raw
+      .trim()
+      .replaceAll('<|', '')
+      .replaceAll('|>', '')
+      .trim()
+      .toLowerCase();
+  if (cleaned.isEmpty || cleaned == 'nospeech' || cleaned == 'auto') {
+    return null;
+  }
+  return cleaned;
+}
+
+String? _selectDetectedLanguage(List<String> languages) {
+  if (languages.isEmpty) {
+    return null;
+  }
+  for (final language in languages) {
+    if (language == 'zh' || language == 'ja' || language == 'yue') {
+      return language;
+    }
+  }
+  return languages.first;
 }

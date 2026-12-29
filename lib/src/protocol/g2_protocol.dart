@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'g2_display_text.dart';
+import 'g2_firmware.dart';
 
 /// Even Realities G2 BLE identifiers recovered in MentraOS.
 abstract final class G2Ids {
@@ -441,35 +442,48 @@ final class ProtoReader {
     return Uint8List.fromList(value);
   }
 
-  Map<int, Object> readFields() {
+  Map<int, Object> readFields({bool strict = false}) {
     final fields = <int, Object>{};
     while (_offset < data.length) {
       final tag = readVarint();
       if (tag == null) {
+        if (strict) throw const FormatException();
         break;
       }
       final field = tag >> 3;
       final wireType = tag & 0x07;
+      if (strict && (field <= 0 || fields.containsKey(field))) {
+        throw const FormatException();
+      }
       switch (wireType) {
         case 0:
           final value = readVarint();
+          if (strict && value == null) throw const FormatException();
           if (value != null) {
             fields[field] = value;
           }
           break;
         case 2:
           final value = readBytes();
+          if (strict && value == null) throw const FormatException();
           if (value != null) {
             fields[field] = value;
           }
           break;
         case 1:
+          if (strict && _offset + 8 > data.length) {
+            throw const FormatException();
+          }
           _offset = min(_offset + 8, data.length);
           break;
         case 5:
+          if (strict && _offset + 4 > data.length) {
+            throw const FormatException();
+          }
           _offset = min(_offset + 4, data.length);
           break;
         default:
+          if (strict) throw const FormatException();
           _offset = data.length;
           break;
       }
@@ -505,6 +519,35 @@ final class G2GestureEvent {
       path: path,
       typeWasOmitted: typeWasOmitted,
     );
+  }
+}
+
+/// Adapted from G2OtaVersionWire.response in the Even Devices SDK.
+/// Match only the current BASIC_SETTING query, never an asynchronous update.
+G2Firmware? decodeG2Firmware(G2ReceivedMessage message, int? pendingMagic) {
+  if (!message.crcValid ||
+      message.serviceId != G2Ids.serviceG2Settings ||
+      pendingMagic == null ||
+      pendingMagic < 1 ||
+      pendingMagic > 255) {
+    return null;
+  }
+  try {
+    final root = ProtoReader(message.payload).readFields(strict: true);
+    final body = root[4];
+    if (root[1] != 2 ||
+        root[2] != pendingMagic ||
+        body is! Uint8List ||
+        root.keys.any((key) => key >= 3 && key <= 7 && key != 4)) {
+      return null;
+    }
+    final fields = ProtoReader(body).readFields(strict: true);
+    if (fields[1] != 1) return null;
+    final left = G2FirmwareVersion.fromField(fields[5]);
+    final right = G2FirmwareVersion.fromField(fields[6]);
+    return left == null || right == null ? null : G2Firmware(left, right);
+  } on FormatException {
+    return null;
   }
 }
 
@@ -663,6 +706,8 @@ final class G2ReceivedMessage {
 
 final class G2ReceiveAssembler {
   final Map<String, BytesBuilder> _partials = <String, BytesBuilder>{};
+
+  void reset() => _partials.clear();
 
   G2ReceivedMessage? add(Uint8List raw, String source) {
     if (raw.length < 10 || raw[0] != 0xaa) {
@@ -991,6 +1036,7 @@ final class G2Protocol {
 
   Uint8List createTextPage(
     String content, {
+    G2TextSurface surface = G2TextSurface.plain,
     bool showPageIndicator = false,
     int pageIndex = 0,
     int pageCount = 1,
@@ -1002,6 +1048,7 @@ final class G2Protocol {
       content,
       command: 0,
       subField: 3,
+      surface: surface,
       showPageIndicator: showPageIndicator,
       pageIndex: pageIndex,
       pageCount: pageCount,
@@ -1019,6 +1066,7 @@ final class G2Protocol {
   /// container active on current G2 firmware.
   Uint8List rebuildTextPage(
     String content, {
+    G2TextSurface surface = G2TextSurface.plain,
     bool showPageIndicator = false,
     int pageIndex = 0,
     int pageCount = 1,
@@ -1030,6 +1078,7 @@ final class G2Protocol {
       content,
       command: 7,
       subField: 7,
+      surface: surface,
       showPageIndicator: showPageIndicator,
       pageIndex: pageIndex,
       pageCount: pageCount,
@@ -1041,6 +1090,7 @@ final class G2Protocol {
 
   Uint8List _textPageMessage(
     String content, {
+    required G2TextSurface surface,
     required int command,
     required int subField,
     required bool showPageIndicator,
@@ -1050,7 +1100,7 @@ final class G2Protocol {
     required int borderColor,
     required int paddingLength,
   }) {
-    content = sanitizeG2DisplayText(content);
+    content = sanitizeG2DisplayText(content, surface: surface);
     final renderPageIndicator = showPageIndicator && pageCount > 1;
     final resolvedBorderWidth = borderWidth.clamp(0, 32);
     final resolvedBorderColor = borderColor.clamp(0, 15);
@@ -1299,8 +1349,11 @@ final class G2Protocol {
     return '${String.fromCharCodes(runes.take(maximumRunes - 1))}…';
   }
 
-  Uint8List updateText(String content) {
-    content = sanitizeG2DisplayText(content);
+  Uint8List updateText(
+    String content, {
+    G2TextSurface surface = G2TextSurface.plain,
+  }) {
+    content = sanitizeG2DisplayText(content, surface: surface);
     final update = ProtoWriter()
       ..writeInt32(1, 1)
       ..writeInt32(3, 0)

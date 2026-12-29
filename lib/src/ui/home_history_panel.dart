@@ -205,6 +205,9 @@ final class HomeHistoryPanel extends StatefulWidget {
     this.onSendAgentMessage,
     this.savedTranscriptDeliveryState,
     this.onSendSavedTranscript,
+    this.conversationTurnDeliveryState,
+    this.conversationTurnCorrectedText,
+    this.onSendConversationTurn,
     this.onDeleteQueuedAgentMessage,
     this.onTabChanged,
     this.onToggleTranscriptAudio,
@@ -252,6 +255,14 @@ final class HomeHistoryPanel extends StatefulWidget {
   savedTranscriptDeliveryState;
   final Future<String?> Function(SharedTranscript, VoiceWebSocketAgentTarget)?
   onSendSavedTranscript;
+  final SavedTranscriptDeliveryState Function(SharedConversationTurn)?
+  conversationTurnDeliveryState;
+  final String? Function(SharedConversationTurn)? conversationTurnCorrectedText;
+  final Future<String?> Function(
+    SharedConversationTurn,
+    VoiceWebSocketAgentTarget,
+  )?
+  onSendConversationTurn;
   final QueuedAgentMessageDeleter? onDeleteQueuedAgentMessage;
   final ValueChanged<HomeHistoryTab>? onTabChanged;
   final ValueChanged<SharedTranscript>? onToggleTranscriptAudio;
@@ -1347,6 +1358,19 @@ final class _HomeHistoryPanelState extends State<HomeHistoryPanel>
         : turn.isOverlap
         ? 'Overlapping speakers'
         : turn.speakerLabel;
+    final delivery = widget.conversationTurnDeliveryState?.call(turn);
+    final corrected = widget.conversationTurnCorrectedText?.call(turn)?.trim();
+    final send = widget.onSendConversationTurn;
+    final showSend =
+        delivery != null &&
+        delivery != SavedTranscriptDeliveryState.sent &&
+        send != null;
+    final deliveryLabel = switch (delivery) {
+      SavedTranscriptDeliveryState.sent => 'Sent to agent',
+      SavedTranscriptDeliveryState.sending => 'Awaiting agent acknowledgement',
+      SavedTranscriptDeliveryState.correcting => 'Running correction…',
+      SavedTranscriptDeliveryState.unsent || null => null,
+    };
     return Semantics(
       label: '$label said ${turn.text}',
       child: Align(
@@ -1356,57 +1380,119 @@ final class _HomeHistoryPanelState extends State<HomeHistoryPanel>
           constraints: const BoxConstraints(maxWidth: 320),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            child: Column(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Container(
-                      key: ValueKey<String>(
-                        'conversation-speaker-color-${turn.id}',
+                Flexible(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Container(
+                            key: ValueKey<String>(
+                              'conversation-speaker-color-${turn.id}',
+                            ),
+                            width: 12,
+                            height: 12,
+                            decoration: BoxDecoration(
+                              color: markerColor,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: colors.outlineVariant),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              label,
+                              style: theme.textTheme.titleSmall?.copyWith(
+                                color: foreground,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                      width: 12,
-                      height: 12,
-                      decoration: BoxDecoration(
-                        color: markerColor,
-                        shape: BoxShape.circle,
-                        border: Border.all(color: colors.outlineVariant),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        label,
-                        style: theme.textTheme.titleSmall?.copyWith(
+                      const SizedBox(height: 4),
+                      Text(
+                        turn.text,
+                        style: theme.textTheme.bodyMedium?.copyWith(
                           color: foreground,
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  turn.text,
-                  style: theme.textTheme.bodyMedium?.copyWith(
-                    color: foreground,
+                      if (corrected != null &&
+                          corrected.isNotEmpty) ...<Widget>[
+                        const SizedBox(height: 8),
+                        Text(
+                          'Corrected',
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            color: foreground,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          corrected,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: foreground,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 4),
+                      Semantics(
+                        liveRegion: deliveryLabel != null,
+                        child: Text(
+                          <String>[
+                            ?deliveryLabel,
+                            isMoss ? 'MOSS' : 'Conversation',
+                            _savedLabel(context, turn.updatedAt),
+                            _durationLabel(turn.startMs, turn.endMs),
+                          ].join(' · '),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: foreground.withValues(alpha: 0.72),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  '${isMoss ? 'MOSS' : 'Conversation'} · '
-                  '${_savedLabel(context, turn.updatedAt)} · '
-                  '${_durationLabel(turn.startMs, turn.endMs)}',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: foreground.withValues(alpha: 0.72),
+                if (showSend) ...<Widget>[
+                  const SizedBox(width: 8),
+                  SavedTranscriptSendButton(
+                    key: ValueKey<String>('conversation-send-${turn.id}'),
+                    targets: _configuredAgentTargets(),
+                    onSelected: delivery == SavedTranscriptDeliveryState.unsent
+                        ? (target) => _sendConversationTurn(send, turn, target)
+                        : null,
                   ),
-                ),
+                ],
               ],
             ),
           ),
         ),
       ),
     );
+  }
+
+  Future<void> _sendConversationTurn(
+    Future<String?> Function(SharedConversationTurn, VoiceWebSocketAgentTarget)
+    send,
+    SharedConversationTurn turn,
+    VoiceWebSocketAgentTarget target,
+  ) async {
+    String? error;
+    try {
+      error = await send(turn, target);
+    } on Object {
+      error = 'Could not send this conversation turn. Try again.';
+    }
+    if (mounted && error != null) {
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(SnackBar(content: Text(error)));
+    }
   }
 
   Widget _buildVoiceMemo(BuildContext context, VoiceMemoRecord memo) {

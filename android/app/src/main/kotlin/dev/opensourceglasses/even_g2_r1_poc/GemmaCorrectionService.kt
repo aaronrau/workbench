@@ -205,12 +205,19 @@ class GemmaCorrectionService : Service() {
         }
 
         val userMessage =
-            if (task == TASK_MEMO_REVISION) {
-                "Revise the voice memo using the JSON source below. " +
-                    "Return only the complete updated memo text.\n\n$transcript"
-            } else {
-                "Correct the ASR transcript below. Return only the corrected " +
-                    "transcript text.\n\n<transcript>\n$transcript\n</transcript>"
+            when (task) {
+                TASK_MEMO_REVISION ->
+                    "Revise the voice memo using the JSON source below. " +
+                        "Return only the complete updated memo text.\n\n$transcript"
+                TASK_WAKE_MATCH ->
+                    "Check whether this opening speech invokes one of the known " +
+                        "command names. Return only the exact canonical name or NONE." +
+                        "\n\n<opening>\n$transcript\n</opening>"
+                TASK_TRANSLATE_TO_EN ->
+                    "Translate to English:\n\n$transcript"
+                else ->
+                    "Correct the ASR transcript below. Return only the corrected " +
+                        "transcript text.\n\n<transcript>\n$transcript\n</transcript>"
             }
         // LiteRT-LM 0.14.0 does not reject an oversized prompt: it aborts the
         // process from nativeCreateConversation, which kills this service and
@@ -506,9 +513,16 @@ class GemmaCorrectionService : Service() {
         private const val MAX_INSTRUCTION_CHARACTERS = 16_000
         private const val MAX_TRANSCRIPT_CHARACTERS = 6_000
         private const val TASK_TRANSCRIPT_CORRECTION = "transcript_correction"
+        private const val TASK_WAKE_MATCH = "wake_match"
         private const val TASK_MEMO_REVISION = "memo_revision"
+        private const val TASK_TRANSLATE_TO_EN = "translate_to_en"
         private val SUPPORTED_TASKS =
-            setOf(TASK_TRANSCRIPT_CORRECTION, TASK_MEMO_REVISION)
+            setOf(
+                TASK_TRANSCRIPT_CORRECTION,
+                TASK_WAKE_MATCH,
+                TASK_MEMO_REVISION,
+                TASK_TRANSLATE_TO_EN,
+            )
         private const val RUNNING_LOW_MEMORY_LEVEL = 10
         private const val RUNNING_CRITICAL_MEMORY_LEVEL = 15
         private const val DEFAULT_TIMEOUT_MS = 30_000L

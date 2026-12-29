@@ -30,6 +30,7 @@ import 'background/background_service.dart';
 import 'ble/ble_models.dart';
 import 'ble/event_log_filter.dart';
 import 'ble/g2_connection.dart';
+import 'ble/g2_discovery.dart';
 import 'ble/glasses_status_queue.dart';
 import 'ble/r1_connection.dart';
 import 'protocol/g2_protocol.dart';
@@ -338,11 +339,12 @@ QueuedTranscriptTapAction resolveQueuedTranscriptTapAction({
   required int gestureType,
   required bool memoActive,
   required String? queuedTranscript,
+  bool canRoute = true,
 }) {
   if (gestureType != 0 || memoActive || queuedTranscript == null) {
     return QueuedTranscriptTapAction.none;
   }
-  return transcriptBeginsWithWakeWord(queuedTranscript)
+  return canRoute && transcriptBeginsWithWakeWord(queuedTranscript)
       ? QueuedTranscriptTapAction.correctAndRoute
       : QueuedTranscriptTapAction.save;
 }
@@ -463,9 +465,11 @@ base class WearableController extends ChangeNotifier
       onMossDiarizationReady: _mossConversations.accept,
       onVadSpeechEvent: _handleVadSpeechEvent,
       correctionTermsProvider: () => <String>[
-        VoiceMemoService.wakePhrase,
+        if (!usesMoss) VoiceMemoService.wakePhrase,
         ..._voiceWebSocket.config.agentNames,
       ],
+      hasConnectedAgentProvider: () => _voiceWebSocket.hasReadyEndpoint,
+      targetConnectedProvider: _isCorrectionTargetConnected,
       explicitCorrectionEligibilityProvider: (segmentId) =>
           _selectedAgentSpeechRoutes.containsKey(segmentId),
       transcriptCollectionEligibilityProvider: (segmentId) =>
@@ -716,10 +720,12 @@ base class WearableController extends ChangeNotifier
   static const int _maximumLogMessageCharacters = 2048;
 
   BleStatus bleStatus = BleStatus.unknown;
+  bool get bluetoothOff => bleStatus == BleStatus.poweredOff;
   bool scanning = false;
   String? rememberedG2Serial;
   String? rememberedR1Id;
-  final Map<String, G2PairCandidate> _g2ByKey = <String, G2PairCandidate>{};
+  final _g2Discovery = G2Discovery();
+  static const _savedG2Pair = 'g2_bonded_endpoints_v1';
   final Map<String, DiscoveredDevice> _r1ById = <String, DiscoveredDevice>{};
   final Set<String> _loggedR1Advertisements = <String>{};
   final List<PooledLog> logs = <PooledLog>[];
@@ -853,15 +859,22 @@ base class WearableController extends ChangeNotifier
   List<VoiceMemoRecord> get voiceMemos => _voiceMemo.records;
   bool get voiceMemoActive => _voiceMemo.isActive;
 
-  List<G2PairCandidate> get g2Candidates {
-    final values = _g2ByKey.values.toList(growable: false);
-    values.sort((left, right) {
-      if (left.isComplete != right.isComplete) {
-        return left.isComplete ? -1 : 1;
-      }
-      return left.serialNumber.compareTo(right.serialNumber);
-    });
-    return values;
+  List<G2PairCandidate> get g2Candidates =>
+      _g2Discovery.candidates(rememberedG2Serial);
+
+  Future<G2PairCandidate?> pairAfterScan() async {
+    final fresh = g2Candidates.where((pair) => pair.isComplete).firstOrNull;
+    if (!Platform.isAndroid || fresh != null || bluetoothOff) return fresh;
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      return await _g2Discovery.recoverBondedPair(
+        saved: preferences.getStringList(_savedG2Pair),
+        remembered: rememberedG2Serial,
+        bonded: G2Connection.isBonded,
+      );
+    } on Object {
+      return null;
+    }
   }
 
   List<DiscoveredDevice> get r1Candidates {
@@ -1041,6 +1054,7 @@ base class WearableController extends ChangeNotifier
     await preferences.remove('r1_direct_input_mode');
     _statusSubscription = _ble.statusStream.listen((status) {
       bleStatus = status;
+      g2.handleAdapterStatus(status);
       addLog('BLE', 'Adapter: ${status.name}');
       _safeNotify();
     });
@@ -1075,7 +1089,7 @@ base class WearableController extends ChangeNotifier
     try {
       await _requestPermissions();
       await stopScan();
-      _g2ByKey.clear();
+      _g2Discovery.clear();
       _r1ById.clear();
       _loggedR1Advertisements.clear();
       scanning = true;
@@ -1106,11 +1120,7 @@ base class WearableController extends ChangeNotifier
   }
 
   void _onDiscovered(DiscoveredDevice device) {
-    final pair = G2PairCandidate.fromDevice(device);
-    if (pair != null) {
-      final existing = _g2ByKey[pair.key];
-      _g2ByKey[pair.key] = (existing ?? pair).merge(device);
-    } else if (isR1(device)) {
+    if (isR1(device)) {
       _r1ById[device.id] = device;
       if (_loggedR1Advertisements.add(device.id)) {
         final serviceData = device.serviceData.entries
@@ -1130,7 +1140,7 @@ base class WearableController extends ChangeNotifier
               'serviceData=${serviceData.isEmpty ? 'none' : serviceData}',
         );
       }
-    } else {
+    } else if (!_g2Discovery.observe(device)) {
       return;
     }
     _notifyTimer ??= Timer(const Duration(milliseconds: 120), () {
@@ -1169,9 +1179,18 @@ base class WearableController extends ChangeNotifier
       await stopScan();
       await _runtime.setWearableSessionActive(true);
       await g2.connect(pair);
+      if (!g2.isConnected) return;
       rememberedG2Serial = pair.serialNumber;
       final preferences = await SharedPreferences.getInstance();
       await preferences.setString('remembered_g2_serial', pair.serialNumber);
+      if (Platform.isAndroid && !pair.fromBondCache) {
+        final snapshot = pair.bondedSnapshot;
+        if (snapshot != null) {
+          await preferences.setStringList(_savedG2Pair, snapshot);
+        } else {
+          await preferences.remove(_savedG2Pair);
+        }
+      }
       await _linkRingAndGlasses();
     } finally {
       _audioPipeline.setMossInputActive(g2.isConnected);
@@ -1375,9 +1394,17 @@ base class WearableController extends ChangeNotifier
     );
   }
 
-  Future<void> refreshConversations() {
+  Future<void> refreshConversations() async {
     _recoverMossConversations();
-    return _sharedAudioExportStore.refreshConversations();
+    await _sharedAudioExportStore.refreshConversations();
+    try {
+      await _savedTranscriptStore.refreshConversationCorrections(
+        _sharedAudioExportStore.conversations,
+      );
+      _safeNotify();
+    } on Object {
+      // Keep the available conversation turns if reading manual corrections fails.
+    }
   }
 
   Future<void> restartConversationWorkerForTest() =>
@@ -1618,9 +1645,45 @@ base class WearableController extends ChangeNotifier
       transcript.audioFileName != null &&
       transcript.audioFileName == _sharedAudioExportStore.playingAudioFileName;
 
+  bool _isCorrectionTargetConnected(String target) {
+    if (target.trim().toLowerCase() ==
+        VoiceMemoService.wakePhrase.toLowerCase()) {
+      return true;
+    }
+    return _voiceWebSocket.isAgentConnected(target);
+  }
+
+  bool _canRouteQueuedWakeTranscript(String transcript) {
+    final wakeWindow = extractLeadingWakeWindow(transcript);
+    if (wakeWindow == null) {
+      return false;
+    }
+    final directTerm = exactDirectWakeTerm(wakeWindow, <String>[
+      if (!usesMoss) VoiceMemoService.wakePhrase,
+      ..._voiceWebSocket.config.agentNames,
+    ]);
+    if (directTerm != null) {
+      return _isCorrectionTargetConnected(directTerm);
+    }
+    return _voiceWebSocket.hasReadyEndpoint ||
+        (!usesMoss && MemoInvocation.hasWakeEvidence(wakeWindow));
+  }
+
   SavedTranscriptDeliveryState savedTranscriptDeliveryState(
     SharedTranscript transcript,
   ) => _transcriptDeliveryState(transcriptDeliveryKey(transcript.id));
+
+  SavedTranscriptDeliveryState conversationTurnDeliveryState(
+    SharedConversationTurn turn,
+  ) => _transcriptDeliveryState(
+    transcriptDeliveryKey(_conversationTurnDeliveryId(turn)),
+  );
+
+  String? conversationTurnCorrectedText(SharedConversationTurn turn) =>
+      _savedTranscriptStore.correctionForConversationTurn(turn);
+
+  static String _conversationTurnDeliveryId(SharedConversationTurn turn) =>
+      'conversation:${turn.id}';
 
   SavedTranscriptDeliveryState _transcriptDeliveryState(String key) {
     if (_webSocketMessageStore.hasAcknowledgedTranscript(key) ||
@@ -1646,6 +1709,12 @@ base class WearableController extends ChangeNotifier
           )
           .firstOrNull;
 
+  SharedConversationTurn? _currentConversationTurn(
+    SharedConversationTurn turn,
+  ) => conversations
+      .where((current) => current.id == turn.id && current.text == turn.text)
+      .firstOrNull;
+
   Future<String?> sendSavedTranscript(
     SharedTranscript transcript,
     VoiceWebSocketAgentTarget target,
@@ -1662,6 +1731,9 @@ base class WearableController extends ChangeNotifier
     if (endpoint == null ||
         _voiceWebSocket.config.targetForAgent(target.agentName) != target) {
       return 'This agent is no longer available.';
+    }
+    if (!_voiceWebSocket.isEndpointReady(target.endpointId)) {
+      return 'Connect to ${target.agentName} before sending.';
     }
     if (!current.hasCorrection) {
       _manualTranscriptCorrections.add(key);
@@ -1683,6 +1755,9 @@ base class WearableController extends ChangeNotifier
     }
     if (_voiceWebSocket.config.endpointById(target.endpointId) != endpoint) {
       return 'The agent connection changed. Tap send again.';
+    }
+    if (!_voiceWebSocket.isEndpointReady(target.endpointId)) {
+      return 'Connect to ${target.agentName} before sending.';
     }
     final route = _voiceWebSocket.routeTranscriptToSelectedAgent(
       endpointId: target.endpointId,
@@ -1712,6 +1787,79 @@ base class WearableController extends ChangeNotifier
     }
   }
 
+  Future<String?> sendConversationTurn(
+    SharedConversationTurn turn,
+    VoiceWebSocketAgentTarget target,
+  ) async {
+    final deliveryId = _conversationTurnDeliveryId(turn);
+    final key = transcriptDeliveryKey(deliveryId);
+    final current = _currentConversationTurn(turn);
+    if (_disposed || current == null) {
+      return 'This conversation turn is no longer available.';
+    }
+    if (_transcriptDeliveryState(key) != SavedTranscriptDeliveryState.unsent) {
+      return null;
+    }
+    final endpoint = _voiceWebSocket.config.endpointById(target.endpointId);
+    if (endpoint == null ||
+        _voiceWebSocket.config.targetForAgent(target.agentName) != target) {
+      return 'This agent is no longer available.';
+    }
+    if (!_voiceWebSocket.isEndpointReady(target.endpointId)) {
+      return 'Connect to ${target.agentName} before sending.';
+    }
+    if (_savedTranscriptStore.correctionForConversationTurn(current) == null) {
+      _manualTranscriptCorrections.add(key);
+      _safeNotify();
+      try {
+        final error = await _correctConversationTurn(current, key);
+        if (error != null) return error;
+      } finally {
+        _manualTranscriptCorrections.remove(key);
+        _safeNotify();
+      }
+    }
+    if (_transcriptDeliveryState(key) != SavedTranscriptDeliveryState.unsent) {
+      return null;
+    }
+    final updated = _currentConversationTurn(turn);
+    final corrected = updated == null
+        ? null
+        : _savedTranscriptStore.correctionForConversationTurn(updated);
+    if (_disposed || corrected == null) {
+      return 'This conversation turn is no longer available.';
+    }
+    if (_voiceWebSocket.config.endpointById(target.endpointId) != endpoint) {
+      return 'The agent connection changed. Tap send again.';
+    }
+    if (!_voiceWebSocket.isEndpointReady(target.endpointId)) {
+      return 'Connect to ${target.agentName} before sending.';
+    }
+    final route = _voiceWebSocket.routeTranscriptToSelectedAgent(
+      endpointId: target.endpointId,
+      selectedAgent: target.agentName,
+      transcript: corrected,
+    );
+    if (route == null) return 'This agent is no longer available.';
+    if (!_reserveTranscriptDelivery(key)) return null;
+    try {
+      final result = await _voiceWebSocket.sendAgentMessageWithResult(
+        endpointId: route.endpointId!,
+        agent: route.agent,
+        message: route.message,
+      );
+      if (!result.sent) {
+        return 'Could not send to ${target.agentName}. Try again.';
+      }
+      _webSocketMessageStore.markTranscriptAcknowledged(key);
+      _safeNotify();
+      await _persistAcknowledgedAgentMessage(result, transcriptId: deliveryId);
+      return null;
+    } finally {
+      _releaseTranscriptDelivery(key);
+    }
+  }
+
   Future<String?> _correctSavedTranscript(
     SharedTranscript transcript,
     String key,
@@ -1730,12 +1878,7 @@ base class WearableController extends ChangeNotifier
         return null;
       }
       if (!result.isCorrected) {
-        return switch (result.failureReason) {
-          'model_missing' => 'Install the Gemma model to run correction.',
-          'input_too_long' ||
-          'prompt_too_long' => 'This transcript is too long to correct.',
-          _ => 'Gemma correction is unavailable. Try again later.',
-        };
+        return _manualCorrectionFailureMessage(result.failureReason);
       }
       await _savedTranscriptStore.saveCorrection(transcript, result.transcript);
       return null;
@@ -1743,6 +1886,44 @@ base class WearableController extends ChangeNotifier
       return 'Could not correct and save this transcript.';
     }
   }
+
+  Future<String?> _correctConversationTurn(
+    SharedConversationTurn turn,
+    String key,
+  ) async {
+    try {
+      final result = await _audioPipeline.correctCollectedTranscriptPreview(
+        segmentId: 'conv-history-${DateTime.now().microsecondsSinceEpoch}-$key',
+        transcript: turn.text,
+        explicitlyRequested: true,
+      );
+      if (_disposed || _currentConversationTurn(turn) == null) {
+        return 'This conversation turn changed while correction was running.';
+      }
+      if (_transcriptDeliveryState(key) !=
+          SavedTranscriptDeliveryState.correcting) {
+        return null;
+      }
+      if (!result.isCorrected) {
+        return _manualCorrectionFailureMessage(result.failureReason);
+      }
+      await _savedTranscriptStore.saveConversationTurnCorrection(
+        turn,
+        result.transcript,
+      );
+      return null;
+    } on Object {
+      return 'Could not correct and save this conversation turn.';
+    }
+  }
+
+  static String _manualCorrectionFailureMessage(String? reason) =>
+      switch (reason) {
+        'model_missing' => 'Install the Gemma model to run correction.',
+        'input_too_long' ||
+        'prompt_too_long' => 'This transcript is too long to correct.',
+        _ => 'Gemma correction is unavailable. Try again later.',
+      };
 
   bool _reserveTranscriptDelivery(String key) {
     final state = _transcriptDeliveryState(key);
@@ -2236,6 +2417,9 @@ base class WearableController extends ChangeNotifier
         gestureType: event.type,
         memoActive: _voiceMemo.isActive,
         queuedTranscript: queuedTranscript?.transcript,
+        canRoute:
+            queuedTranscript != null &&
+            _canRouteQueuedWakeTranscript(queuedTranscript.transcript),
       );
       switch (queuedAction) {
         case QueuedTranscriptTapAction.none:
@@ -2372,6 +2556,9 @@ base class WearableController extends ChangeNotifier
   Future<void> _runSelectedAgentPreviewCorrection(
     SelectedAgentTranscriptSession session,
   ) async {
+    if (!_voiceWebSocket.isAgentConnected(session.agent)) {
+      return;
+    }
     while (session.previewEnabled &&
         !session.isCanceled &&
         (session.isListening || session.isFinishing)) {
@@ -2632,7 +2819,8 @@ base class WearableController extends ChangeNotifier
       );
       return;
     }
-    if (session.previewEnabled) {
+    final agentConnected = _voiceWebSocket.isAgentConnected(session.agent);
+    if (agentConnected && session.previewEnabled) {
       await _ensureSelectedAgentPreviewCorrection(session);
     }
     if (!session.markSubmitted()) {
@@ -2653,28 +2841,37 @@ base class WearableController extends ChangeNotifier
     try {
       final correctionMode = session.sendCorrectionMode;
       final previewResult = _selectedAgentPreviewResults[session.id];
-      final accepted = switch (correctionMode) {
-        SelectedAgentSendCorrectionMode.reusePreview =>
-          await _audioPipeline.submitCollectedTranscriptProjection(
-            segmentId: session.id,
-            rawTranscript: session.transcript,
-            transcript: session.previewTranscript!,
-            isCorrected: true,
-            previewResult: previewResult,
-          ),
-        SelectedAgentSendCorrectionMode.preserveRaw =>
-          await _audioPipeline.submitCollectedTranscriptProjection(
-            segmentId: session.id,
-            rawTranscript: session.transcript,
-            transcript: session.transcript,
-            isCorrected: false,
-          ),
-        SelectedAgentSendCorrectionMode.correctAtSend =>
-          await _audioPipeline.correctCollectedTranscript(
-            segmentId: session.id,
-            transcript: session.transcript,
-          ),
-      };
+      final accepted = !agentConnected
+          ? await _audioPipeline.submitCollectedTranscriptProjection(
+              segmentId: session.id,
+              rawTranscript: session.transcript,
+              transcript: session.transcript,
+              isCorrected: false,
+              routeToAgent: false,
+              skipReason: 'agent_disconnected',
+            )
+          : switch (correctionMode) {
+              SelectedAgentSendCorrectionMode.reusePreview =>
+                await _audioPipeline.submitCollectedTranscriptProjection(
+                  segmentId: session.id,
+                  rawTranscript: session.transcript,
+                  transcript: session.previewTranscript!,
+                  isCorrected: true,
+                  previewResult: previewResult,
+                ),
+              SelectedAgentSendCorrectionMode.preserveRaw =>
+                await _audioPipeline.submitCollectedTranscriptProjection(
+                  segmentId: session.id,
+                  rawTranscript: session.transcript,
+                  transcript: session.transcript,
+                  isCorrected: false,
+                ),
+              SelectedAgentSendCorrectionMode.correctAtSend =>
+                await _audioPipeline.correctCollectedTranscript(
+                  segmentId: session.id,
+                  transcript: session.transcript,
+                ),
+            };
       if (!accepted) {
         throw StateError('Collected transcript was not accepted.');
       }
@@ -3035,6 +3232,7 @@ base class WearableController extends ChangeNotifier
     final isDetail = _agentHistory.mode == G2AgentHistoryMode.detail;
     final isSelector = _agentHistory.mode == G2AgentHistoryMode.selector;
     final content = _agentHistory.render();
+    final surface = _agentHistory.textSurface;
     final pageIndex = isDetail ? _agentHistory.detailPageIndex : 0;
     final pageCount = isDetail ? _agentHistory.detailPageCount : 1;
     final key =
@@ -3061,6 +3259,7 @@ base class WearableController extends ChangeNotifier
           // History owns the full-page image container. Changing this owner
           // revokes any waveform fragments queued for the visualizer surface.
           displayOwner: 'history',
+          surface: surface,
           maximumTextRows: isSelector
               ? G2AgentHistoryState.selectorMaximumRenderedRows
               : null,
@@ -3188,6 +3387,7 @@ base class WearableController extends ChangeNotifier
         segmentId: segmentId,
         transcript: transcript,
         sent: false,
+        translated: delivery.isTranslation,
       );
       addLog(
         'WebSocket',
@@ -3195,15 +3395,6 @@ base class WearableController extends ChangeNotifier
             'reason=${delivery.correctionFailureReason ?? 'correction_not_completed'}',
       );
       return;
-    }
-    if (!delivery.isCorrected) {
-      addLog(
-        'WebSocket',
-        '[WorkBench][VoiceRoute] state=uncorrected_route '
-            'reason=${delivery.correctionFailureReason ?? 'correction_unavailable'} '
-            'transcript=raw',
-        isWarning: true,
-      );
     }
     final correctedRoute = selectedRoute == null
         ? _voiceWebSocket.routeForTranscript(transcript)
@@ -3234,6 +3425,29 @@ base class WearableController extends ChangeNotifier
                 : 'missing_leading_hey_evidence'}',
       );
       return;
+    }
+    final endpointId = route.endpointId;
+    if (endpointId == null || !_voiceWebSocket.isEndpointReady(endpointId)) {
+      await _completeTranscriptProjection(
+        segmentId: segmentId,
+        transcript: transcript,
+        sent: false,
+      );
+      addLog(
+        'WebSocket',
+        '[WorkBench][VoiceWebSocket] state=saved routed=false '
+            'reason=agent_disconnected',
+      );
+      return;
+    }
+    if (!delivery.isCorrected) {
+      addLog(
+        'WebSocket',
+        '[WorkBench][VoiceRoute] state=uncorrected_route '
+            'reason=${delivery.correctionFailureReason ?? 'correction_unavailable'} '
+            'transcript=raw',
+        isWarning: true,
+      );
     }
     final deliveryKey = transcriptDeliveryKey(segmentId);
     if (!_reserveTranscriptDelivery(deliveryKey)) {
@@ -3296,11 +3510,16 @@ base class WearableController extends ChangeNotifier
     required String segmentId,
     required String transcript,
     required bool sent,
+    bool translated = false,
   }) async {
     _audioPipeline.updateTranscriptDelivery(
       segmentId,
       transcript,
-      sent ? TranscriptPreviewStatus.sent : TranscriptPreviewStatus.saved,
+      sent
+          ? TranscriptPreviewStatus.sent
+          : (translated
+                ? TranscriptPreviewStatus.translated
+                : TranscriptPreviewStatus.saved),
     );
     if (_agentHistory.completeTargetedSpeech(
       segmentId: segmentId,
@@ -3781,7 +4000,7 @@ base class WearableController extends ChangeNotifier
       logs.removeRange(_memoryPressureLogEntries, logs.length);
     }
     if (!scanning) {
-      _g2ByKey.clear();
+      _g2Discovery.clear();
       _r1ById.clear();
       _loggedR1Advertisements.clear();
     }

@@ -49,7 +49,6 @@ class MainActivity : FlutterActivity() {
             "dev.opensourceglasses.even_g2_r1_poc.SHOW_AGENT_SENDING_FIXTURE"
         private const val STORAGE_PREFERENCES = "workbench_storage"
         private const val STORAGE_DIRECTORY_URI = "shared_audio_directory_uri"
-        private const val STORAGE_DOCUMENT_INDEX = "shared_audio_document_index"
         private const val HISTORY_SNAPSHOT_MIME_TYPE = "application/vnd.sqlite3"
         private const val MAX_HISTORY_SNAPSHOT_BYTES = 128L * 1024L * 1024L
         private val HISTORY_SNAPSHOT_FILE_NAMES =
@@ -57,8 +56,6 @@ class MainActivity : FlutterActivity() {
                 "workbench-history-cache-a.sqlite3",
                 "workbench-history-cache-b.sqlite3",
             )
-        internal const val CORRECTION_PROMPT_FILE_NAME =
-            "workbench-correction-prompt.txt"
         private const val MAX_CORRECTION_PROMPT_CHARACTERS = 10_000
         private const val AGENT_SERVER_SETTINGS_FILE_NAME =
             "workbench-agent-servers.json"
@@ -75,9 +72,7 @@ class MainActivity : FlutterActivity() {
     private val historyExecutor = Executors.newSingleThreadExecutor()
     private val historySnapshotHandler = Handler(Looper.getMainLooper())
     private val historySnapshotLock = Any()
-    private val documentIndexLock = Any()
-    private var cachedDocumentIndex: MutableMap<String, Uri>? = null
-    private var documentIndexWriteQueued = false
+    private val documentIndex get() = (application as WorkBenchApplication).documentIndex
     @Volatile private var storageClosing = false
     private var historySnapshotQueued = false
     private var requestedHistorySnapshot: Pair<Uri, String>? = null
@@ -285,7 +280,16 @@ class MainActivity : FlutterActivity() {
         )
         storageChannel.setMethodCallHandler { call, result ->
             when (call.method) {
-                "currentDirectory" -> result.success(currentDirectory())
+                "currentDirectory" -> storageExecutor.execute {
+                    try {
+                        val directory = currentDirectory()
+                        runOnUiThread { result.success(directory) }
+                    } catch (_: Exception) {
+                        runOnUiThread {
+                            result.error("directory_access", "Could not load the selected folder.", null)
+                        }
+                    }
+                }
                 "chooseDirectory" -> chooseDirectory(result)
                 "clearDirectory" -> {
                     clearDirectory()
@@ -581,8 +585,8 @@ class MainActivity : FlutterActivity() {
             val directoryChanged =
                 preferences.getString(STORAGE_DIRECTORY_URI, null) != uri.toString()
             if (directoryChanged) {
-                preferences.edit().remove(STORAGE_DOCUMENT_INDEX).apply()
-                synchronized(documentIndexLock) { cachedDocumentIndex = null }
+                preferences.edit().remove(SharedDocumentIndex.LEGACY_KEY).apply()
+                documentIndex.reset()
             }
             releaseStoredDirectory(except = uri)
             preferences.edit()
@@ -616,6 +620,12 @@ class MainActivity : FlutterActivity() {
 
     private fun currentDirectory(): Map<String, String>? {
         val uri = storedDirectoryUri() ?: return null
+        val preferences = getSharedPreferences(STORAGE_PREFERENCES, Context.MODE_PRIVATE)
+        preferences.getStringSet(SharedDocumentIndex.LEGACY_KEY, null)?.let { legacy ->
+            val imported = documentIndex.migrate(legacy)
+            preferences.edit().remove(SharedDocumentIndex.LEGACY_KEY).apply()
+            Log.i("WorkBench", "[WorkBench][SharedStorage] state=index_migrated documents=$imported")
+        }
         return try {
             directoryMessage(uri)
         } catch (_: Exception) {
@@ -664,7 +674,9 @@ class MainActivity : FlutterActivity() {
             getSharedPreferences(STORAGE_PREFERENCES, Context.MODE_PRIVATE)
                 .edit()
                 .remove(STORAGE_DIRECTORY_URI)
+                .remove(SharedDocumentIndex.LEGACY_KEY)
                 .apply()
+            documentIndex.reset()
             sharedHistoryCache.reset()
             return null
         }
@@ -676,9 +688,9 @@ class MainActivity : FlutterActivity() {
         getSharedPreferences(STORAGE_PREFERENCES, Context.MODE_PRIVATE)
             .edit()
             .remove(STORAGE_DIRECTORY_URI)
-            .remove(STORAGE_DOCUMENT_INDEX)
+            .remove(SharedDocumentIndex.LEGACY_KEY)
             .apply()
-        synchronized(documentIndexLock) { cachedDocumentIndex = null }
+        documentIndex.reset()
         sharedHistoryCache.reset()
     }
 
@@ -723,7 +735,6 @@ class MainActivity : FlutterActivity() {
                         exported++
                     }
                 }
-                queueSharedHistorySnapshot(directory, reason = "export")
                 runOnUiThread { result.success(exported) }
             } catch (_: Exception) {
                 runOnUiThread {
@@ -767,7 +778,7 @@ class MainActivity : FlutterActivity() {
             if (!sharedHistoryCache.hasExportRecord(source.name) ||
                 sharedDocumentIsCurrent(indexedTarget, source)
             ) {
-                updateHistoryCache(source)
+                updateHistoryCache(directory, source)
                 sharedHistoryCache.markExported(source)
                 return false
             }
@@ -789,14 +800,18 @@ class MainActivity : FlutterActivity() {
             } ?: throw IllegalStateException("The document provider is not writable.")
         }
         rememberDocument(source.name, target)
-        updateHistoryCache(source)
+        updateHistoryCache(directory, source)
         sharedHistoryCache.markExported(source)
         return true
     }
 
-    private fun updateHistoryCache(source: File) {
+    private fun updateHistoryCache(directory: Uri, source: File) {
         try {
             sharedHistoryCache.indexExportedFile(source)
+            // A recovery batch can contain only unchanged files. Queue a
+            // snapshot for an index update, including a missing fingerprint,
+            // without forcing a full database copy after every batch.
+            queueSharedHistorySnapshot(directory, reason = "export")
         } catch (_: Exception) {
             try {
                 sharedHistoryCache.invalidateSnapshots()
@@ -1530,8 +1545,7 @@ class MainActivity : FlutterActivity() {
                         !sharedHistoryCache.hasTranscriptSnapshot()
                     ) {
                         try {
-                            val scanned = readSharedTranscriptions(directory)
-                            sharedHistoryCache.replaceTranscripts(scanned)
+                            refreshSharedHistory(directory, messages = false)
                             val recoveredConversationTurns =
                                 sharedHistoryCache
                                     .reconcileConversationTurnsFromTranscripts()
@@ -1577,182 +1591,71 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun readSharedTranscriptions(
-        directory: Uri,
-    ): List<Map<String, Any?>> {
-        data class Entry(
-            var originalDocument: Uri? = null,
-            var legacyDocument: Uri? = null,
-            var correctedDocument: Uri? = null,
-            var audioFileName: String? = null,
-            var updatedAtMillis: Long = 0,
-        )
-        data class SharedFile(val transcriptId: String, val kind: String)
-
-        fun classify(name: String): SharedFile? {
-            val lower = name.lowercase()
-            if (name.isEmpty() ||
-                lower == CORRECTION_PROMPT_FILE_NAME ||
-                lower.endsWith(".message.txt") ||
-                lower.endsWith(".part.wav") ||
-                lower.endsWith(".part.txt")
-            ) {
-                return null
-            }
-            val suffix =
-                when {
-                    lower.endsWith(".corrected.txt") -> ".corrected.txt"
-                    lower.endsWith(".raw.txt") -> ".raw.txt"
-                    lower.endsWith(".txt") -> ".txt"
-                    lower.endsWith(".wav") -> ".wav"
-                    else -> return null
-                }
-            val id = name.dropLast(suffix.length)
-            if (id.isEmpty()) {
-                return null
-            }
-            val kind =
-                when (suffix) {
-                    ".corrected.txt" -> "corrected"
-                    ".raw.txt" -> "original"
-                    ".txt" -> "legacy"
-                    else -> "audio"
-                }
-            return SharedFile(id, kind)
-        }
-
-        val children =
-            DocumentsContract.buildChildDocumentsUriUsingTree(
-                directory,
-                DocumentsContract.getTreeDocumentId(directory),
-            )
-        val projection =
-            arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-            )
-        val byId = mutableMapOf<String, Entry>()
-        var documentCount = 0
-        var indexedDocumentCount = 0
-        var wavFileCount = 0
-        var transcriptFileCount = 0
-
-        fun indexDocument(
-            name: String,
-            document: Uri,
-            modifiedAtMillis: Long,
-        ) {
-            val sharedFile = classify(name) ?: return
-            val entry = byId.getOrPut(sharedFile.transcriptId) { Entry() }
-            entry.updatedAtMillis =
-                maxOf(entry.updatedAtMillis, modifiedAtMillis)
-            when (sharedFile.kind) {
-                "audio" -> {
-                    wavFileCount++
-                    entry.audioFileName = name
-                }
-                "original" -> {
-                    transcriptFileCount++
-                    entry.originalDocument = document
-                }
-                "corrected" -> {
-                    transcriptFileCount++
-                    entry.correctedDocument = document
-                }
-                else -> {
-                    transcriptFileCount++
-                    entry.legacyDocument = document
-                }
-            }
-        }
-
-        for ((name, document) in documentIndex()) {
-            if (!documentBelongsToTree(directory, document) || !documentExists(document)) {
-                continue
-            }
-            indexedDocumentCount++
-            indexDocument(name, document, documentLastModified(document))
-        }
-        contentResolver.query(children, projection, null, null, null)?.use { cursor ->
-            val idColumn =
-                cursor.getColumnIndexOrThrow(
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                )
-            val nameColumn =
-                cursor.getColumnIndexOrThrow(
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                )
-            val modifiedColumn =
-                cursor.getColumnIndex(
-                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-                )
-            while (cursor.moveToNext()) {
-                documentCount++
-                val name = cursor.getString(nameColumn)?.trim().orEmpty()
-                val modified =
-                    if (modifiedColumn >= 0 && !cursor.isNull(modifiedColumn)) {
-                        cursor.getLong(modifiedColumn)
-                    } else {
-                        0L
-                    }
-                val document =
-                    DocumentsContract.buildDocumentUriUsingTree(
+    private fun refreshSharedHistory(directory: Uri, messages: Boolean) {
+        fun checkActive() = check(!storageClosing) { "Activity closed during refresh." }
+        sharedHistoryCache.rebuildFromDocuments(
+            cacheDir = cacheDir,
+            messages = messages,
+            enumerate = { add ->
+                val children =
+                    DocumentsContract.buildChildDocumentsUriUsingTree(
                         directory,
-                        cursor.getString(idColumn),
+                        DocumentsContract.getTreeDocumentId(directory),
                     )
-                indexDocument(name, document, modified)
-            }
-        }
-        val results = mutableListOf<Map<String, Any?>>()
-        var readableTranscriptCount = 0
-        val sortedEntries =
-            byId.entries.sortedWith(
-                compareByDescending<Map.Entry<String, Entry>> {
-                    it.value.updatedAtMillis
-                }.thenByDescending { it.key },
-            )
-        for ((id, entry) in sortedEntries) {
-            val originalDocument =
-                entry.originalDocument ?: entry.legacyDocument ?: continue
-            val originalText =
+                val projection =
+                    arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                    )
+                val rows = contentResolver.query(children, projection, null, null, null)
+                    ?: throw IllegalStateException("The document listing is unavailable.")
+                rows.use { cursor ->
+                    val idColumn = cursor.getColumnIndexOrThrow(projection[0])
+                    val nameColumn = cursor.getColumnIndexOrThrow(projection[1])
+                    val modifiedColumn = cursor.getColumnIndex(projection[2])
+                    while (cursor.moveToNext()) {
+                        checkActive()
+                        val name = cursor.getString(nameColumn)?.trim().orEmpty()
+                        if (name.endsWith(".message.txt", ignoreCase = true) != messages) continue
+                        val document =
+                            DocumentsContract.buildDocumentUriUsingTree(
+                                directory,
+                                cursor.getString(idColumn),
+                            )
+                        val modified =
+                            if (modifiedColumn >= 0 && !cursor.isNull(modifiedColumn)) {
+                                cursor.getLong(modifiedColumn)
+                            } else {
+                                0L
+                            }
+                        add(name, document.toString(), modified)
+                    }
+                }
+                documentIndex.forEachDocument { name, uri ->
+                    checkActive()
+                    add(name, uri, null)
+                }
+            },
+            resolveIndexedTime = { raw ->
+                checkActive()
+                val document = Uri.parse(raw)
+                if (documentBelongsToTree(directory, document) && documentExists(document)) {
+                    documentLastModified(document)
+                } else {
+                    null
+                }
+            },
+            readDocument = { raw ->
+                checkActive()
                 try {
-                    readTranscriptText(originalDocument)
+                    readTranscriptText(Uri.parse(raw))
                 } catch (_: Exception) {
                     ""
                 }
-            if (originalText.isEmpty()) {
-                continue
-            }
-            readableTranscriptCount++
-            val correctedText =
-                entry.correctedDocument?.let { document ->
-                    try {
-                        readTranscriptText(document).ifEmpty { null }
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
-            results.add(
-                mapOf(
-                    "id" to id,
-                    "originalText" to originalText,
-                    "correctedText" to correctedText,
-                    "audioFileName" to entry.audioFileName,
-                    "updatedAtMillis" to entry.updatedAtMillis,
-                ),
-            )
-        }
-        Log.i(
-            "WorkBench",
-            "[WorkBench][SharedStorage] state=list_scan " +
-                "provider_documents=$documentCount " +
-                "indexed_documents=$indexedDocumentCount " +
-                "wav_files=$wavFileCount " +
-                "transcript_files=$transcriptFileCount " +
-                "readable_transcripts=$readableTranscriptCount",
+            },
+            stillCurrent = { !storageClosing && storedDirectoryUri() == directory },
         )
-        return results
     }
 
     private fun listMessages(
@@ -1776,8 +1679,7 @@ class MainActivity : FlutterActivity() {
                         !sharedHistoryCache.hasMessageSnapshot()
                     ) {
                         try {
-                            val scanned = readSharedMessages(directory)
-                            sharedHistoryCache.replaceMessages(scanned)
+                            refreshSharedHistory(directory, messages = true)
                             queueSharedHistorySnapshot(
                                 directory,
                                 reason = "message_scan",
@@ -1820,12 +1722,10 @@ class MainActivity : FlutterActivity() {
     ) {
         historyExecutor.execute {
             try {
-                sharedHistoryCache.replaceConversationTurns(turns)
-                storedDirectoryUri()?.let { directory ->
-                    queueSharedHistorySnapshot(
-                        directory,
-                        reason = "conversation_index",
-                    )
+                if (sharedHistoryCache.replaceConversationTurns(turns)) {
+                    storedDirectoryUri()?.let { directory ->
+                        queueSharedHistorySnapshot(directory, reason = "conversation_index")
+                    }
                 }
                 Log.i(
                     "WorkBench",
@@ -1884,117 +1784,6 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
-    }
-
-    private fun readSharedMessages(
-        directory: Uri,
-    ): List<Map<String, Any?>> {
-        data class Entry(
-            val id: String,
-            val direction: String,
-            val document: Uri,
-            val updatedAtMillis: Long,
-        )
-
-        fun direction(name: String): String? {
-            val lower = name.lowercase()
-            return when {
-                lower.endsWith(".sent.message.txt") -> "sent"
-                lower.endsWith(".received.message.txt") -> "received"
-                else -> null
-            }
-        }
-
-        val byName = mutableMapOf<String, Entry>()
-        for ((name, document) in documentIndex()) {
-            val messageDirection = direction(name) ?: continue
-            if (!documentBelongsToTree(directory, document) ||
-                !documentExists(document)
-            ) {
-                continue
-            }
-            byName[name] =
-                Entry(
-                    id = name,
-                    direction = messageDirection,
-                    document = document,
-                    updatedAtMillis = documentLastModified(document),
-                )
-        }
-
-        val children =
-            DocumentsContract.buildChildDocumentsUriUsingTree(
-                directory,
-                DocumentsContract.getTreeDocumentId(directory),
-            )
-        val projection =
-            arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-            )
-        contentResolver.query(children, projection, null, null, null)?.use { cursor ->
-            val idColumn =
-                cursor.getColumnIndexOrThrow(
-                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                )
-            val nameColumn =
-                cursor.getColumnIndexOrThrow(
-                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                )
-            val modifiedColumn =
-                cursor.getColumnIndex(
-                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
-                )
-            while (cursor.moveToNext()) {
-                val name = cursor.getString(nameColumn)?.trim().orEmpty()
-                val messageDirection = direction(name) ?: continue
-                val document =
-                    DocumentsContract.buildDocumentUriUsingTree(
-                        directory,
-                        cursor.getString(idColumn),
-                    )
-                val modified =
-                    if (modifiedColumn >= 0 && !cursor.isNull(modifiedColumn)) {
-                        cursor.getLong(modifiedColumn)
-                    } else {
-                        documentLastModified(document)
-                    }
-                byName[name] =
-                    Entry(
-                        id = name,
-                        direction = messageDirection,
-                        document = document,
-                        updatedAtMillis = modified,
-                    )
-            }
-        }
-        val results = mutableListOf<Map<String, Any?>>()
-        val sortedEntries =
-            byName.values.sortedWith(
-                compareByDescending<Entry> { it.updatedAtMillis }
-                    .thenByDescending { it.id },
-            )
-        for (entry in sortedEntries) {
-            val text =
-                try {
-                    readTranscriptText(entry.document)
-                } catch (_: Exception) {
-                    ""
-                }
-            if (text.isEmpty()) {
-                continue
-            }
-            results.add(
-                mapOf(
-                    "id" to entry.id,
-                    "direction" to entry.direction,
-                    "text" to text,
-                    "updatedAtMillis" to entry.updatedAtMillis,
-                ),
-            )
-        }
-        return results
     }
 
     private fun playAudio(
@@ -2112,56 +1901,12 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    // URI lookups happen for every exported WAV/TXT. Rebuilding the entire
-    // folder map per file makes a large history monopolize the export worker.
-    private fun loadDocumentIndexLocked(): MutableMap<String, Uri> {
-        cachedDocumentIndex?.let { return it }
-        val stored = getSharedPreferences(STORAGE_PREFERENCES, Context.MODE_PRIVATE)
-            .getStringSet(STORAGE_DOCUMENT_INDEX, emptySet()).orEmpty()
-        val documents = mutableMapOf<String, Uri>()
-        for (value in stored) {
-            val separator = value.indexOf('\n')
-            if (separator <= 0 || separator == value.lastIndex) continue
-            documents[value.substring(0, separator)] = Uri.parse(value.substring(separator + 1))
-        }
-        cachedDocumentIndex = documents
-        return documents
-    }
-
-    private fun documentIndex(): Map<String, Uri> = synchronized(documentIndexLock) {
-        loadDocumentIndexLocked().toMap()
-    }
-
-    private fun persistDocumentIndex() {
-        synchronized(documentIndexLock) {
-            documentIndexWriteQueued = false
-            val documents = cachedDocumentIndex ?: return
-            val stored = documents.map { (key, value) -> "$key\n$value" }.toSet()
-            getSharedPreferences(STORAGE_PREFERENCES, Context.MODE_PRIVATE)
-                .edit().putStringSet(STORAGE_DOCUMENT_INDEX, stored).apply()
-        }
-    }
-
     private fun rememberDocument(name: String, document: Uri) {
-        if (storageClosing) return
-        synchronized(documentIndexLock) {
-            val documents = loadDocumentIndexLocked()
-            if (documents[name] == document) return
-            documents[name] = document
-            if (documentIndexWriteQueued) return
-            documentIndexWriteQueued = true
-        }
-        // The files and export fingerprints are already durable. This private
-        // URI lookup cache is reconstructable and can be saved in batches.
-        historySnapshotHandler.postDelayed({
-            if (storageClosing) return@postDelayed
-            storageExecutor.execute { persistDocumentIndex() }
-        }, 1_000L)
+        if (!storageClosing) documentIndex.remember(name, document.toString())
     }
 
     private fun indexedDocument(directory: Uri, name: String): Uri? {
-        val document = synchronized(documentIndexLock) { loadDocumentIndexLocked()[name] }
-            ?: return null
+        val document = documentIndex.find(name)?.let(Uri::parse) ?: return null
         return document.takeIf {
             documentBelongsToTree(directory, it) && documentExists(it)
         }
@@ -2200,6 +1945,7 @@ class MainActivity : FlutterActivity() {
     ): Boolean =
         try {
             directory.authority == document.authority &&
+                directory.authority == document.authority &&
                 DocumentsContract.getTreeDocumentId(directory) ==
                 DocumentsContract.getTreeDocumentId(document)
         } catch (_: IllegalArgumentException) {
@@ -2268,7 +2014,6 @@ class MainActivity : FlutterActivity() {
         if (::mossBridge.isInitialized) mossBridge.dispose()
         stopSharedAudio()
         historySnapshotHandler.removeCallbacksAndMessages(null)
-        persistDocumentIndex()
         storageExecutor.shutdown()
         historyExecutor.shutdown()
         MicrophoneCaptureService.pendingStart?.invoke("Microphone activity closed")

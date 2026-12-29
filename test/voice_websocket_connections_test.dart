@@ -325,6 +325,67 @@ void main() {
     expect(second.received.single['message'], 'still routed after removal');
     expect(second.connectionCount, 1);
   });
+
+  test(
+    'reports per-endpoint readiness and restricts live wake routing to hey + 4 words',
+    () async {
+      final good = await _MockAgentServer.start(<String>['Beta']);
+      addTearDown(good.close);
+      final config = VoiceWebSocketConfig.validateEndpoints(
+        <VoiceWebSocketEndpointConfig>[
+          _endpoint(
+            id: 'offline',
+            host: '127.0.0.2',
+            port: 1,
+            secret: 'offline-server-secret',
+            agents: <String>['Alpha'],
+          ),
+          _endpoint(
+            id: 'online',
+            host: '127.0.0.3',
+            port: good.port,
+            secret: 'online-server-secret',
+            agents: <String>['Beta'],
+          ),
+        ],
+      );
+      final connections = VoiceWebSocketConnections(
+        configStore: VoiceWebSocketConfigStore.inMemory(config),
+        readyTimeout: const Duration(milliseconds: 300),
+        reconnectDelays: const <Duration>[],
+      );
+      addTearDown(connections.close);
+
+      await connections.initialize();
+      await _waitFor(() => connections.isEndpointReady('online'));
+
+      expect(connections.hasReadyEndpoint, isTrue);
+      expect(connections.isEndpointReady('offline'), isFalse);
+      expect(connections.isAgentConnected('Alpha'), isFalse);
+      expect(connections.isAgentConnected('Beta'), isTrue);
+
+      // Inside "hey + 4 words" routes normally.
+      final near = connections.routeForTranscript(
+        'Hey please tell Beta to check the build.',
+        evidenceTranscript: 'Hey please tell Beta to check the build.',
+      );
+      expect(near?.agent, 'Beta');
+
+      // Mentioning an agent after "hey + 4 words" must not route.
+      final far = connections.routeForTranscript(
+        'Hey everyone, yesterday I talked to Beta about the build.',
+        evidenceTranscript:
+            'Hey everyone, yesterday I talked to Beta about the build.',
+      );
+      expect(far, isNull);
+
+      // Bare "Hey" with no following words must not route.
+      expect(
+        connections.routeForTranscript('Beta', evidenceTranscript: 'Hey'),
+        isNull,
+      );
+    },
+  );
 }
 
 VoiceWebSocketEndpointConfig _endpoint({

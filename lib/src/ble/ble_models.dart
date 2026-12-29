@@ -18,6 +18,7 @@ final class G2PairCandidate {
     this.right,
     this.leftMac,
     this.rightMac,
+    this.fromBondCache = false,
   });
 
   final String key;
@@ -26,8 +27,9 @@ final class G2PairCandidate {
   final DiscoveredDevice? right;
   final String? leftMac;
   final String? rightMac;
+  final bool fromBondCache;
 
-  bool get isComplete => left != null && right != null;
+  bool get isComplete => left != null && right != null && left!.id != right!.id;
 
   G2PairCandidate merge(DiscoveredDevice device) {
     final side = g2SideFromName(device.name);

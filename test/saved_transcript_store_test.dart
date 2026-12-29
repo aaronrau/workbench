@@ -34,4 +34,53 @@ void main() {
       expect(restored.history(empty).single.correctedText, isNull);
     },
   );
+
+  test(
+    'persists manual conversation turn corrections independently of Messages',
+    () async {
+      final root = await Directory.systemTemp.createTemp(
+        'workbench-conv-history-test-',
+      );
+      addTearDown(() => root.deleteSync(recursive: true));
+      final turn = SharedConversationTurn(
+        id: 'turn-1',
+        conversationId: 'conversation-1',
+        speakerId: 'primary-user',
+        speakerLabel: 'You',
+        text: 'Hey flex, run the synthetic chek.',
+        startMs: 0,
+        endMs: 2500,
+        confidence: 0.9,
+        updatedAt: DateTime.utc(2026, 1, 1),
+        isPrimary: true,
+        isOverlap: false,
+      );
+
+      final store = SavedTranscriptStore(supportDirectory: () async => root);
+      await store.saveConversationTurnCorrection(
+        turn,
+        'Flux, run the synthetic check.',
+      );
+      expect(
+        store.correctionForConversationTurn(turn),
+        'Flux, run the synthetic check.',
+      );
+
+      // Refreshing Messages transcripts must not evict conversation turn edits.
+      await store.refresh(const <SharedTranscript>[]);
+      expect(
+        store.correctionForConversationTurn(turn),
+        'Flux, run the synthetic check.',
+      );
+
+      final restored = SavedTranscriptStore(supportDirectory: () async => root);
+      await restored.refreshConversationCorrections(<SharedConversationTurn>[
+        turn,
+      ]);
+      expect(
+        restored.correctionForConversationTurn(turn),
+        'Flux, run the synthetic check.',
+      );
+    },
+  );
 }

@@ -152,6 +152,12 @@ The microphone notification format observed in MentraOS and on hardware is:
 - 40 compressed bytes per frame; and
 - normally five frames / 200 compressed bytes per BLE notification.
 
+Work Bench accepts whole groups of one to twelve LC3 frames. It separates
+the G2 sequence header and the optional metadata after a five-frame batch
+before journaling. One lens supplies the stream at a time. If the active lens
+goes quiet for one second, the other can take over. Silence with identical
+audio bytes and a fresh sequence number still advances the recording.
+
 The app journals compressed LC3, decodes it to 16 kHz PCM with Google liblc3,
 segments speech with Silero VAD, and transcribes saved segments locally with a
 selected Sherpa-ONNX backend. Options include Tiny Whisper, Parakeet 110M CTC,
@@ -223,6 +229,16 @@ errors still crash normally. G2 reconnect retries wait through the powered-off
 state. An independent watchdog reissues the Hub audio-start command if control
 links recover but LC3 notifications remain stale.
 
+During discovery, a later scan response can supply a missing serial for the
+same endpoint. Work Bench groups distinct left and right addresses, prefers
+the last connected serial, and ignores ambiguous groups. On Android the
+app stores the last complete serial and both endpoint and ring-handoff
+addresses in private preferences after a successful connection. If no pair
+advertises, both saved bonds must still exist and agree with any fresh
+observations. A saved connection also needs a fresh G2 settings response or
+audio packet before Work Bench treats it as connected. It never initiates
+pairing from a saved address.
+
 iOS declares `bluetooth-central`, which allows CoreBluetooth event delivery
 while suspended subject to system scheduling. iOS does not allow an ordinary
 third-party app to guarantee indefinite execution. The current BLE dependency
@@ -290,8 +306,18 @@ batches and refreshes only while that text tab is selected.
   markers only in Conversation.
 - `android/.../MainActivity.kt` — scoped Android document-tree access,
   transcript enumeration, and content-URI media playback.
+- `android/.../SharedDocumentIndex.kt` — private SQLite lookups for exported
+  file names and document URIs. The first launch imports the old preferences
+  set in one transaction. Subsequent exports update one mapping at a time.
 - `android/.../SharedHistoryCache.kt` — app-private SQLite index plus validated
   shared-folder recovery snapshots for history and speaker-attributed turns.
+  A folder refresh stages rows in a private scratch database before replacing
+  the cached history. Recovery snapshots exclude document URIs and export
+  fingerprints.
+- `tool/validate_android_history.sh <android-serial>` runs a synthetic
+  migration and refresh on Android using the Kotlin CLI, Android SDK 36 and
+  build tools 36.0.0. It uses an isolated temporary directory and leaves the
+  installed app and its shared folder untouched.
 - `android/.../BleConnectionService.kt` — Android foreground service and wake
   lock.
 - `android/.../WorkBenchApplication.kt` — native BLE cancellation safety.
