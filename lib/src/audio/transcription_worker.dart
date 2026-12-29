@@ -58,7 +58,15 @@ final class TranscriptionRecoveryTracker {
   }
 }
 
-final class TranscriptionSupervisor {
+abstract interface class AudioTranscriptionSupervisor {
+  String? get activeProvider;
+  Future<String> start();
+  void transcribe(String segmentId, String wavPath);
+  Future<void> restartForTest();
+  Future<void> dispose();
+}
+
+final class TranscriptionSupervisor implements AudioTranscriptionSupervisor {
   TranscriptionSupervisor({
     required this.model,
     required this.speechPath,
@@ -94,14 +102,17 @@ final class TranscriptionSupervisor {
   bool _disposed = false;
   bool _restarting = false;
   String? _activeJobId;
+  @override
   String? activeProvider;
 
+  @override
   Future<String> start() async {
     _restorePending();
     await _spawn();
     return _ready!.future.timeout(const Duration(minutes: 3));
   }
 
+  @override
   void transcribe(String segmentId, String wavPath) {
     if (_disposed) {
       return;
@@ -117,6 +128,7 @@ final class TranscriptionSupervisor {
     _dispatchNext();
   }
 
+  @override
   Future<void> restartForTest() async {
     if (_disposed || _isolate == null) {
       return;
@@ -462,6 +474,7 @@ final class TranscriptionSupervisor {
     _exit = null;
   }
 
+  @override
   Future<void> dispose() async {
     _disposed = true;
     _restartTimer?.cancel();

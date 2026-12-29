@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'gemma_model.dart';
 import 'speech_model.dart';
 
 typedef ModelStageStatus = void Function(String message);
@@ -47,6 +48,15 @@ final class ModelAssetStore {
   Future<SpeechModelDefinition> startupModel(
     SpeechModelDefinition preferred,
   ) async {
+    if (preferred == gemma4E4bAudioModel) {
+      final gemmaPath = await GemmaModelStore(
+        supportDirectory: _supportDirectory,
+      ).installedModelPath();
+      if (gemmaPath != null) {
+        return preferred;
+      }
+      return startupModel(cohereTranscribe2NanoModel);
+    }
     if (preferred != cohereTranscribe2NanoModel) return preferred;
     final support = await _supportDirectory();
     final root = '${support.path}/workbench/models';
@@ -147,6 +157,22 @@ final class ModelAssetStore {
     required Directory modelRoot,
     required ModelStageStatus onStatus,
   }) async {
+    if (definition.architecture == SpeechModelArchitecture.gemmaAudio) {
+      onStatus('Verifying ${definition.displayName}…');
+      final gemmaPath = await GemmaModelStore(
+        supportDirectory: _supportDirectory,
+      ).installedModelPath();
+      if (gemmaPath == null) {
+        throw StateError(
+          '${definition.displayName} requires the staged Gemma 4 E4B model.',
+        );
+      }
+      return TranscriptionModelPaths(
+        definition: definition,
+        tokens: '',
+        model: gemmaPath,
+      );
+    }
     final directory = definition.bundledAssetDirectory == null
         ? Directory('${modelRoot.path}/${definition.id}')
         : modelRoot;

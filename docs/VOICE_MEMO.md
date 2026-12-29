@@ -71,7 +71,10 @@ rather than timing out after a few seconds — you do not need to repeat
 - Non-English utterances (for example Chinese, Japanese, Cantonese, or Korean
   from SenseVoiceSmall) are translated to English via `translate_to_en` even if
   automatic coding-agent correction is turned off, and `memo_revision` also
-  translates any mixed-language content into natural English.
+  translates any mixed-language content into natural English. When **Gemma 4
+  E4B Audio (1-step EN)** is selected as the speech model, Gemma translates
+  captured WAV speech directly to English in a single step (`audio_translate_to_en`)
+  with no separate STT or text-translation pass.
 
 Memo records live under the application-support directory:
 

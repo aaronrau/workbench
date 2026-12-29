@@ -1619,6 +1619,7 @@ final class _FakeGemmaClient implements GemmaCorrectionClient {
   Future<void> prepareEngine({
     required String modelPath,
     required String modelId,
+    bool enableAudio = false,
   }) async {
     preparedModelPaths.add(modelPath);
   }
@@ -1679,6 +1680,7 @@ final class _BlockingGemmaClient implements GemmaCorrectionClient {
   Future<void> prepareEngine({
     required String modelPath,
     required String modelId,
+    bool enableAudio = false,
   }) async {}
 
   @override
@@ -1711,6 +1713,7 @@ final class _InvalidGemmaClient implements GemmaCorrectionClient {
   Future<void> prepareEngine({
     required String modelPath,
     required String modelId,
+    bool enableAudio = false,
   }) async {}
 
   @override
@@ -1742,6 +1745,7 @@ final class _RestartingGemmaClient implements GemmaCorrectionClient {
   Future<void> prepareEngine({
     required String modelPath,
     required String modelId,
+    bool enableAudio = false,
   }) async {}
 
   @override
@@ -1777,6 +1781,7 @@ final class _TwoStageGemmaClient implements GemmaCorrectionClient {
   Future<void> prepareEngine({
     required String modelPath,
     required String modelId,
+    bool enableAudio = false,
   }) async {}
 
   @override
