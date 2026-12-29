@@ -37,6 +37,8 @@ typedef FinalTranscriptHandler =
     Future<void> Function(FinalTranscriptDelivery delivery);
 typedef CorrectionTermsProvider = Iterable<String> Function();
 typedef HasConnectedAgentProvider = bool Function();
+typedef ContinuousMemoActiveProvider = bool Function();
+typedef EmptyTranscriptObserver = void Function(String segmentId);
 typedef ExplicitCorrectionEligibilityProvider = bool Function(String segmentId);
 typedef TranscriptCollectionEligibilityProvider =
     bool Function(String segmentId);
@@ -95,6 +97,8 @@ TranscriptCorrectionOutcome correctionOutcomeForSkipReason(String reason) =>
       'no_wake_word' ||
       'wake_no_match' ||
       'agent_disconnected' ||
+      'memo_command' ||
+      'memo_active' ||
       'empty_transcript' => TranscriptCorrectionOutcome.ineligible,
       _ => TranscriptCorrectionOutcome.unavailable,
     };
@@ -169,6 +173,8 @@ final class AudioPipelineCoordinator {
     this.correctionTermsProvider,
     this.hasConnectedAgentProvider,
     this.targetConnectedProvider,
+    this.isContinuousMemoActiveProvider,
+    this.onEmptyTranscript,
     this.explicitCorrectionEligibilityProvider,
     this.transcriptCollectionEligibilityProvider,
     this.onCollectedTranscript,
@@ -208,6 +214,8 @@ final class AudioPipelineCoordinator {
   final CorrectionTermsProvider? correctionTermsProvider;
   final HasConnectedAgentProvider? hasConnectedAgentProvider;
   final CorrectionTargetConnectedProvider? targetConnectedProvider;
+  final ContinuousMemoActiveProvider? isContinuousMemoActiveProvider;
+  final EmptyTranscriptObserver? onEmptyTranscript;
   final ExplicitCorrectionEligibilityProvider?
   explicitCorrectionEligibilityProvider;
   final TranscriptCollectionEligibilityProvider?
@@ -224,6 +232,8 @@ final class AudioPipelineCoordinator {
   final TranscriptTurnState _transcriptTurn = TranscriptTurnState();
   final Map<String, VadSpeechSegment> _speechSegments =
       <String, VadSpeechSegment>{};
+  final LinkedHashSet<String> _streamedMemoConversations =
+      LinkedHashSet<String>();
   final Map<String, Completer<TranscriptCorrectionPreviewResult>>
   _previewCorrections =
       <String, Completer<TranscriptCorrectionPreviewResult>>{};
@@ -1032,6 +1042,23 @@ final class AudioPipelineCoordinator {
       onChanged();
       return;
     }
+    final memoActive =
+        !usesMoss && (isContinuousMemoActiveProvider?.call() ?? false);
+    if (mayRoute && segment != null) {
+      final alreadyStreamed = _streamedMemoConversations.contains(
+        segment.conversationId,
+      );
+      if (!segment.isConversationFinal && memoActive) {
+        _streamedMemoConversations.add(segment.conversationId);
+        while (_streamedMemoConversations.length > 64) {
+          _streamedMemoConversations.remove(_streamedMemoConversations.first);
+        }
+        actionText = collectedText;
+      } else if (segment.isConversationFinal && alreadyStreamed) {
+        _streamedMemoConversations.remove(segment.conversationId);
+        actionText = collectedText;
+      }
+    }
     final routableText = actionText;
     if (routableText == null) {
       log(
@@ -1052,6 +1079,7 @@ final class AudioPipelineCoordinator {
         correctionTermsProvider?.call().toList(growable: false) ??
         const <String>[];
     if (routableText.isEmpty) {
+      onEmptyTranscript?.call(id);
       log(
         'Pipeline',
         '[WorkBench][VoiceRoute] state=suppressed segment=$id '
@@ -1087,11 +1115,25 @@ final class AudioPipelineCoordinator {
     }
     final explicitlyTargeted =
         explicitCorrectionEligibilityProvider?.call(id) ?? false;
-    final correctionEligible = isLiveTranscriptCorrectionEligible(
-      routableText,
-      explicitlyTargeted: explicitlyTargeted,
-    );
-    final translationSourceLanguage = !correctionEligible
+    final exactMemoCommand =
+        !usesMoss &&
+        !explicitlyTargeted &&
+        MemoInvocation.parse(routableText) != null;
+    final activeMemoControl =
+        memoActive &&
+        !explicitlyTargeted &&
+        (MemoInvocation.hasWakeEvidence(routableText) ||
+            MemoInvocation.isStandaloneStopCandidate(routableText));
+    final correctionEligible =
+        explicitlyTargeted ||
+        (!exactMemoCommand &&
+            !memoActive &&
+            isLiveTranscriptCorrectionEligible(
+              routableText,
+              explicitlyTargeted: false,
+            ));
+    final translationSourceLanguage =
+        (!correctionEligible && !exactMemoCommand && !activeMemoControl)
         ? resolveTranslationSourceLanguage(
             routableText,
             detectedLanguage: result.detectedLanguage,
@@ -1100,8 +1142,14 @@ final class AudioPipelineCoordinator {
     final shouldTranslate = translationSourceLanguage != null;
     String? skipReason;
     var jobTerms = correctionTerms;
-    if (shouldTranslate) {
+    if (exactMemoCommand || activeMemoControl) {
       jobTerms = const <String>[];
+      skipReason = 'memo_command';
+    } else if (shouldTranslate) {
+      jobTerms = const <String>[];
+    } else if (memoActive) {
+      jobTerms = const <String>[];
+      skipReason = 'memo_active';
     } else if (!correctionEligible) {
       skipReason = 'no_wake_word';
     } else if (!explicitlyTargeted) {
@@ -1130,6 +1178,7 @@ final class AudioPipelineCoordinator {
       queuedAt: result.queuedAt,
       correctionTerms: jobTerms,
       routeWhenCorrected: !shouldTranslate,
+      explicitlyRequested: shouldTranslate && memoActive,
       requireWakeMatch: !explicitlyTargeted && !shouldTranslate,
       task: shouldTranslate
           ? GemmaTextTask.translateToEn
@@ -2286,6 +2335,7 @@ final class AudioPipelineCoordinator {
     activeCorrectionProvider = null;
     _vadRecovery.clear();
     _speechSegments.clear();
+    _streamedMemoConversations.clear();
     _vadRecoveryBytes = 0;
     _decodeQueue.clear();
     _decodeBackpressureReported = false;
@@ -2338,6 +2388,7 @@ final class AudioPipelineCoordinator {
       }
     }
     _speechSegments.clear();
+    _streamedMemoConversations.clear();
     _decodeQueue.clear();
     await _decoder.dispose();
     _correctionConfigStore.removeListener(onChanged);

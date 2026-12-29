@@ -605,10 +605,13 @@ final class SharedAudioExportStore extends ChangeNotifier {
 
   bool _isShareablePath(String path) {
     final lower = path.toLowerCase();
-    return (lower.endsWith('.wav') || lower.endsWith('.txt')) &&
+    return (lower.endsWith('.wav') ||
+            lower.endsWith('.txt') ||
+            lower.endsWith('.md')) &&
         !lower.endsWith('.moss.txt') &&
         !lower.endsWith('.part.wav') &&
-        !lower.endsWith('.part.txt');
+        !lower.endsWith('.part.txt') &&
+        !lower.endsWith('.part.md');
   }
 
   static int _compareConversationTurns(

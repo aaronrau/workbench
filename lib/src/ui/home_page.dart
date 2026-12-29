@@ -776,11 +776,11 @@ final class _HomePageState extends State<HomePage> {
             Text('File storage', style: theme.textTheme.titleSmall),
             const SizedBox(height: 4),
             Text(
-              'Choose a device folder for Files-visible WAV audio and text '
-              'transcripts, sent and received agent messages, and the '
-              'correction prompt. Home can read and play transcript files; '
-              'private durable copies remain available if shared access is '
-              'interrupted.',
+              'Choose a device folder for Files-visible WAV audio, text '
+              'transcripts, Markdown voice notes (.md), sent and received '
+              'agent messages, and the correction prompt. Other apps can '
+              'access exported .md notes; private durable copies remain '
+              'available if shared access is interrupted.',
               style: theme.textTheme.bodyMedium,
             ),
             const SizedBox(height: 8),

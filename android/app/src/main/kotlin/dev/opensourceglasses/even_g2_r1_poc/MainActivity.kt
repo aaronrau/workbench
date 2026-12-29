@@ -763,6 +763,7 @@ class MainActivity : FlutterActivity() {
             when (source.extension.lowercase()) {
                 "wav" -> "audio/wav"
                 "txt" -> "text/plain"
+                "md" -> "text/markdown"
                 else -> throw IllegalArgumentException("Unsupported export type.")
             }
         val rootDocument =
@@ -775,7 +776,7 @@ class MainActivity : FlutterActivity() {
             if (sharedHistoryCache.isCurrentExport(source)) {
                 return false
             }
-            if (!sharedHistoryCache.hasExportRecord(source.name) ||
+            if (!sharedHistoryCache.hasExportRecord(source.name) &&
                 sharedDocumentIsCurrent(indexedTarget, source)
             ) {
                 updateHistoryCache(directory, source)
@@ -807,11 +808,13 @@ class MainActivity : FlutterActivity() {
 
     private fun updateHistoryCache(directory: Uri, source: File) {
         try {
-            sharedHistoryCache.indexExportedFile(source)
-            // A recovery batch can contain only unchanged files. Queue a
-            // snapshot for an index update, including a missing fingerprint,
-            // without forcing a full database copy after every batch.
-            queueSharedHistorySnapshot(directory, reason = "export")
+            if (sharedHistoryCache.indexExportedFile(source)) {
+                // A recovery batch can contain only unchanged files. Queue a
+                // snapshot for an index update, including a missing
+                // fingerprint, without forcing a full database copy for
+                // non-history exports such as Markdown voice notes.
+                queueSharedHistorySnapshot(directory, reason = "export")
+            }
         } catch (_: Exception) {
             try {
                 sharedHistoryCache.invalidateSnapshots()
@@ -1006,11 +1009,44 @@ class MainActivity : FlutterActivity() {
         source: File,
     ): Boolean {
         val sourceModified = source.lastModified()
-        val documentModified = documentLastModified(document)
-        return sourceModified > 0 &&
-            documentModified > 0 &&
-            documentModified >= sourceModified
+        if (sourceModified <= 0) {
+            return false
+        }
+        val (documentModified, documentSize) = documentMetadata(document)
+        if (documentModified <= 0) {
+            return false
+        }
+        if (documentModified > sourceModified) {
+            return true
+        }
+        return documentModified == sourceModified &&
+            documentSize >= 0 &&
+            documentSize == source.length()
     }
+
+    private fun documentMetadata(document: Uri): Pair<Long, Long> =
+        try {
+            contentResolver.query(
+                document,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                    DocumentsContract.Document.COLUMN_SIZE,
+                ),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val modified = if (!cursor.isNull(0)) cursor.getLong(0) else 0L
+                    val size = if (!cursor.isNull(1)) cursor.getLong(1) else -1L
+                    modified to size
+                } else {
+                    0L to -1L
+                }
+            } ?: (0L to -1L)
+        } catch (_: Exception) {
+            0L to -1L
+        }
 
     private fun findChild(
         directory: Uri,

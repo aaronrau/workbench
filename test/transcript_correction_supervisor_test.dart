@@ -1424,7 +1424,7 @@ void main() {
     );
   });
 
-  test('detects Chinese, Japanese, and Cantonese translation eligibility', () {
+  test('detects Chinese, Japanese, Cantonese, and Korean translation eligibility', () {
     expect(resolveTranslationSourceLanguage('开放时间早上九点至下午五点。'), 'zh');
     expect(
       resolveTranslationSourceLanguage('うちの中学は弁当制で、持っていけない場合は50円の学校販売のパンを買う。'),
@@ -1436,6 +1436,14 @@ void main() {
         detectedLanguage: '<|yue|>',
       ),
       'yue',
+    );
+    expect(resolveTranslationSourceLanguage('내일 오후 세 시에 회의가 있습니다.'), 'ko');
+    expect(
+      resolveTranslationSourceLanguage(
+        'Bonjour tout le monde',
+        detectedLanguage: '<|fr|>',
+      ),
+      'fr',
     );
     expect(
       needsEnglishTranslation('The tribal chieftain called for the boy.'),
@@ -1449,6 +1457,60 @@ void main() {
       isFalse,
     );
   });
+
+  test(
+    'explicitly requested memo translation runs even when automatic correction is disabled',
+    () async {
+      await configStore.setEnabled(false);
+      final completed = Completer<CorrectedTranscriptResult>();
+      final translateClient = _TwoStageGemmaClient(
+        fullResponse: 'The meeting starts at 3:00 PM tomorrow.',
+      );
+      final supervisor = TranscriptCorrectionSupervisor(
+        speechPath: speech.path,
+        configStore: configStore,
+        modelStore: modelStore,
+        client: translateClient,
+        onCorrected: completed.complete,
+        onUncorrected: (_, _, reason) {
+          fail('Explicit memo translation should complete: $reason');
+        },
+        onStatus: (_, {isError = false}) {},
+      );
+      addTearDown(supervisor.dispose);
+      await supervisor.start();
+      const koText = '내일 오후 세 시에 회의가 시작됩니다.';
+      final raw = File('${speech.path}/ko-memo-turn.raw.txt')
+        ..writeAsStringSync('$koText\n');
+
+      await supervisor.queue(
+        TranscriptCorrectionJob(
+          segmentId: 'ko-memo-turn',
+          rawPath: raw.path,
+          sttModel: 'sense-voice-small',
+          sttProvider: 'cpu',
+          audioMs: 3200,
+          sttDecodeMs: 110,
+          sttTotalMs: 120,
+          queuedAt: DateTime.now().toUtc(),
+          routeWhenCorrected: false,
+          explicitlyRequested: true,
+          task: GemmaTextTask.translateToEn,
+          sourceLanguage: 'ko',
+          liveTranscript: koText,
+        ),
+      );
+
+      final result = await completed.future.timeout(const Duration(seconds: 5));
+      expect(result.isTranslation, isTrue);
+      expect(result.sourceLanguage, 'ko');
+      expect(result.correctedText, 'The meeting starts at 3:00 PM tomorrow.');
+      expect(
+        translateClient.requests.single.instructions,
+        contains('spoken Korean'),
+      );
+    },
+  );
 
   test(
     'translates Chinese and Japanese VAD transcripts via translate_to_en without agent routing',

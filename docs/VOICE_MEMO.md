@@ -1,88 +1,125 @@
-# Hey Memo voice notes
+# Hey Memo continuous voice notes
 
-Work Bench has a local `Hey Memo` agent that turns successive dictated
-utterances into one coherent on-device note. Memo input is downstream of
-durable raw transcription and is never sent to the Voice WebSocket.
+Work Bench has a local `Hey Memo` assistant that continuously transcribes,
+translates non-English speech to English, and updates one coherent on-device
+note until the speaker explicitly stops it. Memo input is downstream of durable
+raw transcription and is never sent to the Voice WebSocket.
 
 ```text
-G2 audio → journal → VAD → raw transcript → Gemma correction
-                                      │              │
-                                      └──── segment ─┘
-                                                │
-                         leading "Hey Memo" or active memo owner
-                                                │
-                                   durable memo source record
-                                                │
-                         Gemma memo revision in isolated process
-                                                │
-                         atomic memo JSON + TXT / Conversation UI
-                                                │
+G2 / phone audio → journal → VAD → raw transcript
+                                         │
+             ┌───────────────────────────┴───────────────────────────┐
+             │                                                       │
+  leading "Hey Memo" (or active stop phrase)                active continuous note
+             │                                                       │
+  Gemma memo_intent classification                   non-English → translate_to_en
+  (start_note / stop_note / none)                                    │
+             │                                        durable memo source record
+             └───────────────────────────┬───────────────────────────┘
+                                         │
+                         Gemma memo_revision in isolated process
+                                         │
+                         atomic memo JSON + .md / shared folder / Conversation UI
+                                         │
                               bounded live projection on G2
 ```
 
-## Invocation correction
+## Intent classification and activation
 
-An exact leading `Hey Memo` in raw STT activates the local agent immediately.
-`Hey Memo` is also included in Gemma's bounded correction vocabulary so a
-plausible leading acoustic variant can be restored before routing. The prompt
-requires a leading invocation and memo-taking context. Corrected activation
-also checks the durable raw transcript for both `Hey` and exact or explicitly
-supported memo-like acoustic evidence such as `me mo` or `mimo`; a standalone
-`Hey` cannot be expanded into the wake phrase. Ordinary prose such as `I wrote
-a memo yesterday` must not activate the agent.
+When a leading `Hey Memo` (or supported memo-like acoustic variant such as
+`Hey me mo` or `Hey mimo`) is detected, Work Bench classifies the utterance
+using Gemma's dedicated `memo_intent` task in the isolated LiteRT-LM process:
 
-Words following the invocation become the first source utterance. While memo
-mode is active, every newly started live VAD segment belongs to that memo before
-WebSocket matching. Raw and corrected transcript files remain independently
-durable.
+- **`start_note`** (for example, `Hey Memo, take a note`, `Hey Memo, start
+  taking notes`, or `Hey Memo, take a note: <initial text>`): starts a
+  continuous note-taking session. Command words are stripped; any dictated
+  content immediately following the start command becomes the first source
+  utterance.
+- **`stop_note`** (for example, `Hey Memo, stop`, `Hey Memo, stop taking note`,
+  `Hey Memo, end taking note`, `Hey Memo, finish the note`, or a standalone
+  `end taking note` / `stop taking note` while a note is already active):
+  finalizes and saves the active note without adding the stop command to the
+  note.
+- **`none`**: ignored when no note is active (never opens a note for casual
+  remarks or bare `Hey Memo`); while a note is active, non-command speech
+  continues into the note.
 
-Correction can finish after later utterances have already reached raw STT. To
-avoid losing those turns, the memo service keeps at most 32 recent segment
-states for one minute in memory only. When a corrected invocation activates,
-it claims the later buffered segments in order and waits for any unfinished raw
-turn. The backlog is never written into a memo unless correction validates the
-leading invocation.
+Wake evidence still requires both `Hey` and exact or explicitly supported
+memo-like acoustic evidence (`me mo`, `mimo`); a standalone `Hey` cannot be
+expanded into `Hey Memo`, and ordinary prose such as `I wrote a memo yesterday`
+cannot activate the assistant. If Gemma is missing, times out, or returns
+invalid output, a conservative local fallback still recognizes explicit start
+and stop note phrases so the user is never trapped in an active session.
 
-## Revisions and storage
+Intent classification can finish after later utterances have already reached
+raw STT. To avoid losing those turns, the memo service keeps at most 32 recent
+segment states for one minute in memory only. When `start_note` activates, it
+claims later buffered segments in order and waits for any unfinished raw or
+translated turn.
+
+## Continuous transcription, translation, and revisions
+
+Once a note session is active, it stays open across arbitrary silence pauses
+rather than timing out after a few seconds — you do not need to repeat
+`Hey Memo` for each utterance.
+
+- Every newly started live VAD segment belongs to the active note before
+  WebSocket matching. Raw and translated/corrected transcript files remain
+  independently durable.
+- During uninterrupted continuous speech, VAD rollover chunks (~15–17 s) stream
+  immediately with overlap deduplication instead of waiting for a silence gap.
+- Non-English utterances (for example Chinese, Japanese, Cantonese, or Korean
+  from SenseVoiceSmall) are translated to English via `translate_to_en` even if
+  automatic coding-agent correction is turned off, and `memo_revision` also
+  translates any mixed-language content into natural English.
 
 Memo records live under the application-support directory:
 
 ```text
 workbench/memos/
 ├── <memo-id>.memo.json
-└── <memo-id>.memo.txt
+└── <memo-id>.md
 ```
 
-The JSON record retains ordered source utterances, the current generated note,
-revision number, timestamps, status, and a metadata-only error code. Every
-update uses a partial file followed by atomic rename. The text file is a
-readable derivative of the same current note.
+The JSON record retains ordered source utterances (both raw original text and
+translated/final text), the current generated note, revision number,
+timestamps, status, and a metadata-only error code. Every update uses a partial
+file followed by atomic rename. The `.md` file is a clean Markdown derivative
+(`# Title` heading plus concise paragraphs/bullets) with a stable filename
+across every revision of the note.
+
+When an Android shared folder is selected under **Tools → File storage**, Work
+Bench automatically exports `<memo-id>.md` (`text/markdown`) to that folder on
+every revision, on finalization, on app startup, and when choosing a shared
+folder so other apps (such as Files, Obsidian, Markor, or sync tools) can read
+and use the note directly. Subsequent startups skip re-exporting unchanged
+notes so edits made in external apps after finalization are preserved.
 
 Gemma receives the prior committed note plus the ordered source utterances. Its
-separate memo prompt requires a short title, concise paragraphs or bullets,
-preservation of concrete facts and uncertainty, and no invented content.
-Requests use the same isolated, single-worker LiteRT-LM process as transcript
-correction but a distinct `memo_revision` task. New input arriving during a
-revision is coalesced into the next revision; a stale response cannot finalize
-the session.
+separate `memo_revision` prompt requires a short title, concise paragraphs or
+bullets in English, preservation of concrete facts and uncertainty, and no
+invented content. Requests use the same isolated, single-worker LiteRT-LM
+process as transcript correction. New input arriving during a revision is
+coalesced into the next revision; a stale response cannot finalize the session.
 
 If Gemma is missing, times out, returns invalid output, or its process stops,
-the ordered dictated text remains the fallback note. Capture, VAD, STT, raw
-transcript access, and memo finalization remain available.
+the ordered transcribed/translated text remains the fallback note. Capture,
+VAD, STT, raw transcript access, and memo finalization remain available.
 
-## Silence and explicit finish
+## Stopping and explicit finish
 
-The normal VAD turn closes after VAD remains inactive for 1.5 seconds (about
-two seconds of acoustic silence including Silero qualification). Memo mode
-keeps the outer session open for exactly five seconds of total silence:
+Continuous note-taking ends only on an explicit stop boundary:
 
-```text
-2.00 s nominal VAD turn boundary + 3.00 s memo continuation window = 5.00 s
-```
+1. **Voice stop command**: `Hey Memo, stop`, `Hey Memo, stop taking note`,
+   `Hey Memo, end taking note`, `Hey Memo, finish the note`, or a standalone
+   `end taking note` / `stop taking note` while active.
+2. **G2/R1 double tap**: consumed before normal gesture behavior, flushes any
+   active VAD segment, and begins finalization.
+3. **Wearable disconnect**: finalizes cleanly after flushing.
 
-New `speech_started` activity cancels the continuation timer. At five seconds,
-the memo stops accepting unrelated new turns, waits for the already claimed
-last segment and memo revision with a bounded watchdog, then saves the note.
+When finalization begins, the memo stops accepting unrelated new turns, waits
+for any already claimed raw, translated, or revising utterances with a bounded
+watchdog, then saves the final note.
 
 During memo mode, the G2 page shows:
 
@@ -100,12 +137,10 @@ Each multi-page draft shows `[ current/total · Swipe to scroll ]` on its final
 row. These gestures change only the local G2 projection and never route memo
 text to the Voice WebSocket.
 
-A typed double tap is consumed before the normal gesture/audio behavior,
-flushes any active VAD segment, and begins finalization. Memo display ownership
-pauses normal transcript, inbound-message, gesture-label, and visual pulse
-writes without stopping continuous LC3 capture. The phone retains the complete
-note; the glasses projection is sanitized, host-paginated, and bounded to 4096
-characters.
+Memo display ownership pauses normal transcript, inbound-message, gesture-label,
+and visual pulse writes without stopping continuous LC3 capture. The phone
+retains the complete note; the glasses projection is sanitized, host-paginated,
+and bounded to 4096 characters.
 
 ## History, restart, and privacy
 
@@ -119,20 +154,5 @@ resumes microphone ownership. Late corrected results for a completed memo
 segment remain locally consumed and cannot restart the memo or route to an
 agent.
 
-Logs contain only state, provider, revision, counts, character lengths, and
-timing. They never contain memo or transcript text.
-
-## Validation
-
-Automated coverage includes invocation parsing, standalone-`Hey` rejection,
-corrected invocation recovery, ordinary-prose rejection, iterative revisions,
-five-second timing, resumed speech, last-segment finalization, atomic restart
-recovery, display ownership, the G2 action header, and phone-sized Conversation
-UI.
-
-Physical validation retains the existing Kokoro transport/VAD/STT contract and
-adds fixed synthetic cases for `Hey Memo`, corrected acoustic variants,
-sub-five-second continuation, and the five-second boundary. Validate the
-physical R1/G2 double-tap gesture separately when an operator can actuate the
-ring; automated coverage verifies the same finalization entry point. Raw
-screenshots and physical evidence remain outside the repository.
+Logs contain only state, intent label, provider, revision, counts, character
+lengths, and timing. They never contain memo or transcript text.

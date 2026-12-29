@@ -176,6 +176,26 @@ final class VoiceMemoRecord {
   String encode() => const JsonEncoder.withIndent('  ').convert(toJson());
 }
 
+enum MemoIntent {
+  startNote('start_note'),
+  stopNote('stop_note'),
+  none('none');
+
+  const MemoIntent(this.wireName);
+
+  final String wireName;
+}
+
+final class MemoIntentClassification {
+  const MemoIntentClassification({required this.intent, this.content = ''});
+
+  final MemoIntent intent;
+
+  /// Optional dictated content spoken in the same utterance after a start-note
+  /// command. Always empty for stop-note and non-command classifications.
+  final String content;
+}
+
 final class MemoInvocation {
   const MemoInvocation({required this.body});
 
@@ -184,8 +204,15 @@ final class MemoInvocation {
     caseSensitive: false,
     dotAll: true,
   );
-  static final RegExp _supportedAcousticVariant = RegExp(
-    r'^\s*hey[\s,.;:!?-]+(?:me[\s,.;:!?-]+mo|mimo)\b',
+  static final RegExp _acousticVariantPattern = RegExp(
+    r'^\s*hey[\s,.;:!?-]+(?:memo|me[\s,.;:!?-]+mo|mimo)\b[\s,.;:!?-]*(.*)$',
+    caseSensitive: false,
+    dotAll: true,
+  );
+  static final RegExp _standaloneStopCandidate = RegExp(
+    r'^\s*(?:please[\s,]+)?(?:stop|end|finish)[\s,]+'
+    r'(?:taking[\s,]+(?:a[\s,]+|the[\s,]+)?notes?|note[\s,-]+taking)'
+    r'(?:[\s,]+(?:now|please))?[\s.!?]*$',
     caseSensitive: false,
   );
 
@@ -199,10 +226,25 @@ final class MemoInvocation {
     return MemoInvocation(body: (match.group(1) ?? '').trim());
   }
 
+  /// Parses either an exact leading "Hey Memo" or a supported leading
+  /// memo-like acoustic variant such as "Hey me mo" or "Hey mimo".
+  static MemoInvocation? parseAcousticVariant(String transcript) {
+    final match = _acousticVariantPattern.firstMatch(transcript);
+    if (match == null) {
+      return null;
+    }
+    return MemoInvocation(body: (match.group(1) ?? '').trim());
+  }
+
   /// Whether raw STT contains both the attention word and memo-like acoustic
   /// evidence. Corrected text may normalize that evidence, but it may not
   /// expand a standalone "Hey" into the complete invocation.
   static bool hasWakeEvidence(String rawTranscript) =>
-      parse(rawTranscript) != null ||
-      _supportedAcousticVariant.hasMatch(rawTranscript);
+      parseAcousticVariant(rawTranscript) != null;
+
+  /// Whether an entire utterance spoken during an active note session is a
+  /// standalone stop-taking-note command without the leading "Hey Memo" wake
+  /// phrase (for example, "end taking note" or "stop taking notes").
+  static bool isStandaloneStopCandidate(String transcript) =>
+      _standaloneStopCandidate.hasMatch(transcript);
 }

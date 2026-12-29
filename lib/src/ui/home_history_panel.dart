@@ -1240,9 +1240,12 @@ final class _HomeHistoryPanelState extends State<HomeHistoryPanel>
                     ? 'MOSS speaker turns appear here after transcription. '
                           'Saved voice profiles identify matching speakers; other labels reset per clip.'
                     : widget.analysisEnabled
-                    ? 'No conversations or voice memos yet. Say “Hey Memo” '
-                          'to start a memo.'
-                    : 'Say “Hey Memo” to create a note here. Enable '
+                    ? 'No conversations or voice memos yet. Say “Hey Memo, '
+                          'take a note” to start and “Hey Memo, stop” to finish.'
+                    : 'Say “Hey Memo, take a note” to start a continuous '
+                          'Markdown note (.md) here, and “Hey Memo, stop” to '
+                          'finish. Choose a shared folder in Tools so other '
+                          'apps can access exported .md notes. Enable '
                           'Conversation analysis in Tools to also identify '
                           'speakers. Messages and ordinary transcripts remain '
                           'in the separate Messages tab.',
@@ -1498,7 +1501,7 @@ final class _HomeHistoryPanelState extends State<HomeHistoryPanel>
   Widget _buildVoiceMemo(BuildContext context, VoiceMemoRecord memo) {
     final theme = Theme.of(context);
     final note = memo.note.trim().isEmpty
-        ? 'Waiting for dictated content…'
+        ? (memo.isActive ? 'Listening for notes…' : 'No dictated content.')
         : memo.note.trim();
     return Semantics(
       label: 'Voice memo ${memo.status.label}: $note',
@@ -1521,6 +1524,7 @@ final class _HomeHistoryPanelState extends State<HomeHistoryPanel>
                   '${memo.sources.length} '
                   '${memo.sources.length == 1 ? 'utterance' : 'utterances'} · '
                   '${_savedLabel(context, memo.updatedAt)}'
+                  '${memo.note.trim().isEmpty ? '' : (widget.sharedFolderName == null ? ' · app-only .md' : ' · ${memo.id}.md in ${widget.sharedFolderName}')}'
                   '${memo.errorCode == null ? '' : ' · original retained'}',
                   style: theme.textTheme.bodySmall,
                 ),

@@ -84,7 +84,7 @@ void main() {
     },
   );
 
-  test('exports only final WAV and text files once', () async {
+  test('exports only final WAV, text, and Markdown files once', () async {
     List<String>? exportedPaths;
     messenger.setMockMethodCallHandler(channel, (call) async {
       return switch (call.method) {
@@ -107,16 +107,20 @@ void main() {
       '/private/segment.wav',
       '/private/segment.wav',
       '/private/segment.txt',
+      '/private/memo-20261229-082602-000001.md',
+      '/private/memo-20261229-082602-000001.md',
+      '/private/memo-20261229-082602-000001.part.md',
       '/private/segment.part.wav',
       '/private/transcripts.jsonl',
       '/private/segment.moss.txt',
       '/private/segment.moss.json',
     ]);
 
-    expect(count, 2);
+    expect(count, 3);
     expect(exportedPaths, <String>[
       '/private/segment.wav',
       '/private/segment.txt',
+      '/private/memo-20261229-082602-000001.md',
     ]);
   });
 

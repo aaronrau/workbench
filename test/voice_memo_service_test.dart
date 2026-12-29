@@ -10,19 +10,19 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   late Directory temp;
   late _FakeGemmaClient client;
+  late List<String> logs;
   late VoiceMemoService service;
 
   setUp(() async {
     temp = Directory.systemTemp.createTempSync('workbench-voice-memo-test.');
     client = _FakeGemmaClient();
+    logs = <String>[];
     service = VoiceMemoService(
-      log: (_, _, {bool isError = false}) {},
+      log: (_, message, {bool isError = false}) => logs.add(message),
       onChanged: () {},
       store: VoiceMemoStore(supportDirectory: () async => temp),
       client: client,
       modelPathProvider: () async => '/private/synthetic-model.litertlm',
-      totalSilenceDuration: const Duration(milliseconds: 120),
-      closedTurnSilenceDuration: const Duration(milliseconds: 50),
       finalizationTimeout: const Duration(milliseconds: 500),
     );
     await service.initialize();
@@ -33,26 +33,99 @@ void main() {
     temp.deleteSync(recursive: true);
   });
 
-  test('recognizes only a leading exact local memo invocation', () {
+  test('recognizes leading memo wake evidence and standalone stop phrases', () {
     expect(
-      MemoInvocation.parse('Hey Memo, capture this')?.body,
-      'capture this',
+      MemoInvocation.parse('Hey Memo, take a note')?.body,
+      'take a note',
     );
     expect(
-      MemoInvocation.parse('hey, memo: capture this')?.body,
-      'capture this',
+      MemoInvocation.parse('hey, memo: stop taking note')?.body,
+      'stop taking note',
     );
     expect(MemoInvocation.parse('I wrote a memo yesterday.'), isNull);
-    expect(MemoInvocation.parse('Hey me mo, capture this'), isNull);
-    expect(MemoInvocation.hasWakeEvidence('Hey Memo, capture this'), isTrue);
-    expect(MemoInvocation.hasWakeEvidence('Hey me mo, capture this'), isTrue);
-    expect(MemoInvocation.hasWakeEvidence('Hey mimo, capture this'), isTrue);
+    expect(MemoInvocation.parse('Hey me mo, take a note'), isNull);
+    expect(
+      MemoInvocation.parseAcousticVariant('Hey me mo, take a note')?.body,
+      'take a note',
+    );
+    expect(
+      MemoInvocation.parseAcousticVariant('Hey mimo, stop')?.body,
+      'stop',
+    );
+    expect(MemoInvocation.hasWakeEvidence('Hey Memo, take a note'), isTrue);
+    expect(MemoInvocation.hasWakeEvidence('Hey me mo, take a note'), isTrue);
+    expect(MemoInvocation.hasWakeEvidence('Hey mimo, stop'), isTrue);
     expect(MemoInvocation.hasWakeEvidence('Hey'), isFalse);
     expect(MemoInvocation.hasWakeEvidence('Hey, capture this'), isFalse);
+
+    expect(MemoInvocation.isStandaloneStopCandidate('end taking note'), isTrue);
+    expect(
+      MemoInvocation.isStandaloneStopCandidate('End taking notes.'),
+      isTrue,
+    );
+    expect(
+      MemoInvocation.isStandaloneStopCandidate('Stop taking note please.'),
+      isTrue,
+    );
+    expect(
+      MemoInvocation.isStandaloneStopCandidate('finish taking a note'),
+      isTrue,
+    );
+    expect(MemoInvocation.isStandaloneStopCandidate('stop'), isFalse);
+    expect(
+      MemoInvocation.isStandaloneStopCandidate(
+        'We should stop taking notes after the budget review.',
+      ),
+      isFalse,
+    );
+  });
+
+  test('parses JSON, fenced JSON, and bare intent classification outputs', () {
+    final startJson = VoiceMemoService.parseIntentClassification(
+      '{"intent":"start_note","content":""}',
+      utterance: 'Hey Memo, take a note',
+    );
+    expect(startJson.intent, MemoIntent.startNote);
+    expect(startJson.content, isEmpty);
+
+    final fencedWithContent = VoiceMemoService.parseIntentClassification(
+      '```json\n{"intent":"start_note","content":"buy milk tomorrow"}\n```',
+      utterance: 'Hey Memo, take a note: buy milk tomorrow',
+    );
+    expect(fencedWithContent.intent, MemoIntent.startNote);
+    expect(fencedWithContent.content, 'buy milk tomorrow');
+
+    final echoedCommand = VoiceMemoService.parseIntentClassification(
+      '{"intent":"start_note","content":"take a note"}',
+      utterance: 'Hey Memo, take a note',
+    );
+    expect(echoedCommand.intent, MemoIntent.startNote);
+    expect(echoedCommand.content, isEmpty);
+
+    final stopBare = VoiceMemoService.parseIntentClassification(
+      'STOP_NOTE',
+      utterance: 'Hey Memo, stop',
+    );
+    expect(stopBare.intent, MemoIntent.stopNote);
+    expect(stopBare.content, isEmpty);
+
+    final noneBare = VoiceMemoService.parseIntentClassification(
+      'NONE',
+      utterance: 'Hey Memo, what time is it?',
+    );
+    expect(noneBare.intent, MemoIntent.none);
+
+    expect(
+      () => VoiceMemoService.parseIntentClassification(
+        'not a valid response',
+        utterance: 'Hey Memo, hello',
+      ),
+      throwsFormatException,
+    );
   });
 
   test(
-    'iterates one travel agenda across rambling utterances and pauses',
+    'starts continuous note via intent classification, stays open across silence, translates/adds utterances, and stops on Hey Memo stop',
     () async {
       client.scriptedNotes.addAll(const <String>[
         'Weekend visit plan\n'
@@ -62,218 +135,270 @@ void main() {
             '- Saturday afternoon: browse the food market.',
         'Weekend visit plan\n'
             '- Saturday morning: visit the city museum.\n'
-            '- Saturday afternoon: keep the schedule open.\n'
-            '- Sunday: browse the food market.',
-        'Weekend visit plan\n'
-            '- Saturday morning: visit the city museum.\n'
-            '- Saturday afternoon: keep the schedule open.\n'
-            '- Sunday: browse the food market, then take a river walk.\n'
-            '- Compare train and hotel prices; keep the total under \$800.',
+            '- Sunday: browse the food market.\n'
+            '- Budget cap: keep total under \$800.',
       ]);
 
+      // Raw arrival alone does not start before intent classification.
       expect(
-        service.acceptRawTranscript(
-          'segment-1',
-          'Hey Memo, hmm, I want to plan a weekend visit next month, '
-              'maybe, well, I am not sure which weekend yet',
+        service.acceptRawTranscript('segment-start', 'Hey Memo, take a note'),
+        isFalse,
+      );
+      expect(service.isActive, isFalse);
+
+      expect(
+        await service.acceptFinalTranscript(
+          'segment-start',
+          'Hey Memo, take a note',
+          rawTranscript: 'Hey Memo, take a note',
         ),
         isTrue,
       );
       expect(service.isActive, isTrue);
-      expect(service.records.single.status, VoiceMemoStatus.listening);
+      expect(service.activeMemo?.status, VoiceMemoStatus.listening);
+      expect(service.activeMemo?.sources, isEmpty);
+      expect(client.intentRequests, hasLength(1));
+      expect(client.intentRequests.single.task, GemmaTextTask.memoIntent);
+      expect(client.revisionRequests, isEmpty);
 
+      // Silence passes without auto-finalizing.
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(service.isActive, isTrue);
+
+      service.speechStarted('segment-1');
+      expect(
+        service.acceptRawTranscript(
+          'segment-1',
+          'I want to plan a weekend visit next month',
+        ),
+        isTrue,
+      );
       expect(
         await service.acceptFinalTranscript(
           'segment-1',
-          'Hey Memo, hmm, I want to plan a weekend visit next month. '
-              'I am not sure which weekend yet.',
+          'I want to plan a weekend visit next month; not sure which weekend yet.',
         ),
         isTrue,
       );
-      await _waitFor(() => service.activeMemo?.revision == 1);
       service.speechEnded('segment-1');
+      await _waitFor(() => service.activeMemo?.revision == 1);
 
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      // Another long pause still keeps continuous note open.
+      await Future<void>.delayed(const Duration(milliseconds: 150));
+      expect(service.isActive, isTrue);
+
+      // Translated non-English utterance updates the same note while keeping
+      // raw source text on the source record.
       service.speechStarted('segment-2');
       expect(
-        service.acceptRawTranscript(
-          'segment-2',
-          'hmm put the city museum Saturday morning and the food market '
-              'after lunch',
-        ),
+        service.acceptRawTranscript('segment-2', '周六上午去城市博物馆，下午逛美食市场。'),
         isTrue,
       );
       expect(
         await service.acceptFinalTranscript(
           'segment-2',
-          'Hmm, put the city museum on Saturday morning and browse the '
-              'food market after lunch.',
+          'Visit the city museum Saturday morning and browse the food market in the afternoon.',
+          rawTranscript: '周六上午去城市博物馆，下午逛美食市场。',
         ),
         isTrue,
       );
-      await _waitFor(() => service.activeMemo?.revision == 2);
       service.speechEnded('segment-2');
+      await _waitFor(() => service.activeMemo?.revision == 2);
 
-      await Future<void>.delayed(const Duration(milliseconds: 30));
+      // Ordinary prose containing "stop taking notes" does not stop the note.
       service.speechStarted('segment-3');
       expect(
         service.acceptRawTranscript(
           'segment-3',
-          'actually move the food market to Sunday and leave Saturday '
-              'afternoon open',
+          'Actually move the food market to Sunday, keep it under \$800, and we can stop taking notes on hotels later.',
         ),
         isTrue,
       );
       expect(
         await service.acceptFinalTranscript(
           'segment-3',
-          'Actually, move the food market to Sunday and leave Saturday '
-              'afternoon open.',
+          'Actually move the food market to Sunday, keep it under \$800, and we can stop taking notes on hotels later.',
         ),
         isTrue,
       );
-      await _waitFor(() => service.activeMemo?.revision == 3);
       service.speechEnded('segment-3');
+      await _waitFor(() => service.activeMemo?.revision == 3);
 
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-      service.speechStarted('segment-4');
+      // Explicit voice stop via intent classification finalizes cleanly without
+      // polluting the note or sources with the stop phrase.
+      service.speechStarted('segment-stop');
       expect(
-        service.acceptRawTranscript(
-          'segment-4',
-          'hmm add a river walk and remember compare the train and hotel '
-              'but keep it under eight hundred dollars',
-        ),
+        service.acceptRawTranscript('segment-stop', 'Hey Memo, stop'),
         isTrue,
       );
+      service.speechEnded('segment-stop');
       expect(
         await service.acceptFinalTranscript(
-          'segment-4',
-          'Hmm, add a river walk. Compare train and hotel prices, but keep '
-              'the total under \$800.',
+          'segment-stop',
+          'Hey Memo, stop',
+          rawTranscript: 'Hey Memo, stop',
         ),
         isTrue,
       );
-      await _waitFor(() => service.activeMemo?.revision == 4);
-      service.speechEnded('segment-4');
       await _waitFor(() => !service.isActive);
 
-      expect(client.requests, hasLength(4));
+      expect(client.intentRequests, hasLength(2));
+      expect(client.revisionRequests, hasLength(3));
       expect(
-        client.requests.every(
-          (request) => request.task == GemmaTextTask.memoRevision,
-        ),
-        isTrue,
-      );
-      expect(
-        client.requests.every(
-          (request) => request.instructions.contains('Never invent a fact'),
+        client.revisionRequests.every(
+          (request) =>
+              request.task == GemmaTextTask.memoRevision &&
+              request.instructions.contains('Never invent a fact') &&
+              request.instructions.contains('translate it accurately'),
         ),
         isTrue,
       );
 
       final secondInput =
-          jsonDecode(client.requests[1].transcript) as Map<String, Object?>;
-      final finalInput =
-          jsonDecode(client.requests.last.transcript) as Map<String, Object?>;
+          jsonDecode(client.revisionRequests[1].transcript)
+              as Map<String, Object?>;
       expect(secondInput['currentNote'], client.scriptedNotesUsed.first);
-      expect((finalInput['utterances']! as List<Object?>), hasLength(4));
-      expect(finalInput['currentNote'], client.scriptedNotesUsed[2]);
 
       final memo = service.records.single;
       expect(memo.status, VoiceMemoStatus.finalized);
-      expect(memo.revision, 4);
-      expect(memo.sources, hasLength(4));
+      expect(memo.revision, 3);
+      expect(memo.sources, hasLength(3));
+      expect(memo.sources[1].rawTranscript, '周六上午去城市博物馆，下午逛美食市场。');
+      expect(
+        memo.sources[1].memoText,
+        'Visit the city museum Saturday morning and browse the food market in the afternoon.',
+      );
       expect(memo.note, client.scriptedNotesUsed.last);
-      expect(memo.note, isNot(contains('hmm')));
-      expect(memo.note, contains('Sunday: browse the food market'));
-      expect(memo.note, contains('under \$800'));
+      expect(
+        memo.sources.any((s) => s.memoText.toLowerCase().contains('stop')),
+        isTrue, // segment-3 prose, NOT segment-stop
+      );
+      expect(
+        memo.sources.any((s) => s.segmentId == 'segment-stop'),
+        isFalse,
+      );
+
+      // Logs must never contain transcript or memo content.
+      final combinedLogs = logs.join('\n');
+      expect(combinedLogs, isNot(contains('museum')));
+      expect(combinedLogs, isNot(contains('周六')));
+      expect(combinedLogs, isNot(contains('Weekend visit plan')));
     },
   );
 
-  test('uses a memo-specific Gemma task and iterates the same note', () async {
-    expect(
-      service.acceptRawTranscript(
-        'segment-1',
-        'Hey Memo, the first rough thought',
-      ),
-      isTrue,
-    );
-    expect(service.isActive, isTrue);
-    expect(service.records.single.status, VoiceMemoStatus.listening);
+  test(
+    'stops on Hey Memo stop taking note, Hey Memo end taking note, and standalone end taking note',
+    () async {
+      for (final stopPhrase in const <String>[
+        'Hey Memo, stop taking note',
+        'Hey Memo, end taking note',
+        'End taking note.',
+        'Stop taking notes',
+      ]) {
+        expect(
+          await service.acceptFinalTranscript(
+            'start-$stopPhrase',
+            'Hey Memo, take a note',
+            rawTranscript: 'Hey Memo, take a note',
+          ),
+          isTrue,
+        );
+        expect(service.isActive, isTrue);
 
-    expect(
-      await service.acceptFinalTranscript(
-        'segment-1',
-        'Hey Memo, the first clear thought.',
-      ),
-      isTrue,
-    );
-    await _waitFor(() => service.activeMemo?.revision == 1);
+        service.acceptRawTranscript('item-$stopPhrase', 'Check the build');
+        await service.acceptFinalTranscript(
+          'item-$stopPhrase',
+          'Check the build.',
+        );
+        await _waitFor(() => service.activeMemo?.revision == 1);
 
-    service.speechStarted('segment-2');
-    expect(
-      service.acceptRawTranscript('segment-2', 'and a second rough item'),
-      isTrue,
-    );
-    expect(
-      await service.acceptFinalTranscript(
-        'segment-2',
-        'Add a second clear item.',
-      ),
-      isTrue,
-    );
-    await _waitFor(() => service.activeMemo?.revision == 2);
+        expect(service.acceptRawTranscript('stop-$stopPhrase', stopPhrase), isTrue);
+        expect(
+          await service.acceptFinalTranscript(
+            'stop-$stopPhrase',
+            stopPhrase,
+            rawTranscript: stopPhrase,
+          ),
+          isTrue,
+        );
+        await _waitFor(() => !service.isActive);
 
-    expect(client.requests, hasLength(2));
-    expect(
-      client.requests.every(
-        (request) => request.task == GemmaTextTask.memoRevision,
-      ),
-      isTrue,
-    );
-    expect(client.requests.last.instructions, contains('Never invent a fact'));
-    expect(
-      service.activeMemo?.note,
-      'Project note\n- the first clear thought.\n- Add a second clear item.',
-    );
-  });
+        final latest = service.records.first;
+        expect(latest.status, VoiceMemoStatus.finalized);
+        expect(latest.sources, hasLength(1));
+        expect(latest.sources.single.memoText, 'Check the build.');
+      }
+    },
+  );
 
-  test('corrected wake phrase activates when raw ASR misses it', () async {
-    expect(
-      service.acceptRawTranscript('segment-1', 'Hey me mo, buy tea'),
-      isFalse,
-    );
-    expect(
-      await service.acceptFinalTranscript('segment-1', 'Hey Memo, buy tea.'),
-      isTrue,
-    );
-    await _waitFor(() => service.activeMemo?.revision == 1);
+  test(
+    'captures optional initial content spoken right after Hey Memo take a note',
+    () async {
+      expect(
+        await service.acceptFinalTranscript(
+          'segment-1',
+          'Hey Memo, take a note: buy tea and coffee tomorrow',
+          rawTranscript: 'Hey Memo, take a note: buy tea and coffee tomorrow',
+        ),
+        isTrue,
+      );
+      await _waitFor(() => service.activeMemo?.revision == 1);
 
-    expect(service.isActive, isTrue);
-    expect(service.activeMemo?.sources.single.memoText, 'buy tea.');
+      expect(service.isActive, isTrue);
+      expect(service.activeMemo?.sources, hasLength(1));
+      expect(
+        service.activeMemo?.sources.single.memoText,
+        'buy tea and coffee tomorrow',
+      );
+      expect(
+        service.activeMemo?.note,
+        contains('buy tea and coffee tomorrow'),
+      );
+    },
+  );
+
+  test('ignores non-start Hey Memo intents when no memo is active', () async {
+    for (final utterance in const <String>[
+      'Hey Memo, stop',
+      'Hey Memo, stop taking note',
+      'Hey Memo, what did I write earlier?',
+      'Hey Memo',
+    ]) {
+      expect(
+        await service.acceptFinalTranscript(
+          'seg-$utterance',
+          utterance,
+          rawTranscript: utterance,
+        ),
+        isFalse,
+      );
+    }
+
+    expect(service.isActive, isFalse);
+    expect(service.records, isEmpty);
+    expect(client.revisionRequests, isEmpty);
   });
 
   test('corrected text cannot expand standalone Hey into Hey Memo', () async {
     expect(service.acceptRawTranscript('segment-1', 'Hey'), isFalse);
     expect(
-      await service.acceptFinalTranscript('segment-1', 'Hey Memo.'),
+      await service.acceptFinalTranscript(
+        'segment-1',
+        'Hey Memo, take a note.',
+        rawTranscript: 'Hey',
+      ),
       isFalse,
     );
 
-    expect(service.isActive, isFalse);
-    expect(service.records, isEmpty);
-    expect(client.requests, isEmpty);
-  });
-
-  test('corrected text requires memo-like raw wake evidence', () async {
     expect(
-      service.acceptRawTranscript('segment-1', 'Hey, capture this'),
+      service.acceptRawTranscript('segment-2', 'Hey, capture this'),
       isFalse,
     );
     expect(
       await service.acceptFinalTranscript(
-        'segment-1',
-        'Hey Memo, capture this.',
+        'segment-2',
+        'Hey Memo, take a note: capture this.',
+        rawTranscript: 'Hey, capture this',
       ),
       isFalse,
     );
@@ -283,123 +408,285 @@ void main() {
     expect(client.requests, isEmpty);
   });
 
+  test('acoustic wake variants start and stop via intent classification', () async {
+    expect(
+      service.acceptRawTranscript('segment-1', 'Hey me mo, take a note'),
+      isFalse,
+    );
+    expect(
+      await service.acceptFinalTranscript(
+        'segment-1',
+        'Hey Memo, take a note.',
+        rawTranscript: 'Hey me mo, take a note',
+      ),
+      isTrue,
+    );
+    expect(service.isActive, isTrue);
+
+    expect(service.acceptRawTranscript('segment-2', 'Buy green tea'), isTrue);
+    expect(
+      await service.acceptFinalTranscript('segment-2', 'Buy green tea.'),
+      isTrue,
+    );
+    await _waitFor(() => service.activeMemo?.revision == 1);
+
+    expect(
+      service.acceptRawTranscript('segment-3', 'Hey mimo, stop taking note'),
+      isTrue,
+    );
+    expect(
+      await service.acceptFinalTranscript(
+        'segment-3',
+        'Hey mimo, stop taking note',
+        rawTranscript: 'Hey mimo, stop taking note',
+      ),
+      isTrue,
+    );
+    await _waitFor(() => !service.isActive);
+
+    expect(service.records.single.status, VoiceMemoStatus.finalized);
+    expect(service.records.single.note, contains('Buy green tea.'));
+  });
+
   test(
-    'corrected wake phrase claims later utterances from the pending backlog',
+    'claims later pending utterances (raw and already-finalized) when start_note activates',
     () async {
       service.speechStarted('segment-1');
       service.speechEnded('segment-1');
-      expect(service.acceptRawTranscript('segment-1', 'Hey me mo'), isFalse);
+      expect(
+        service.acceptRawTranscript('segment-1', 'Hey me mo, take a note'),
+        isFalse,
+      );
 
+      // segment-2 finishes before segment-1's correction/intent completes.
       service.speechStarted('segment-2');
       service.speechEnded('segment-2');
       expect(
         service.acceptRawTranscript(
           'segment-2',
-          'hmm plan a weekend visit next month',
+          'Plan a weekend visit next month',
         ),
         isFalse,
       );
-
-      service.speechStarted('segment-3');
-      service.speechEnded('segment-3');
-      expect(
-        service.acceptRawTranscript(
-          'segment-3',
-          'actually move the food market to Sunday',
-        ),
-        isFalse,
-      );
-
-      expect(
-        await service.acceptFinalTranscript('segment-1', 'Hey Memo.'),
-        isTrue,
-      );
-      expect(service.activeMemo?.sources, hasLength(3));
-
       expect(
         await service.acceptFinalTranscript(
           'segment-2',
-          'Hmm, plan a weekend visit next month.',
+          'Plan a weekend visit next month.',
+        ),
+        isFalse,
+      );
+
+      // segment-3 only has raw so far (for example, awaiting translation).
+      service.speechStarted('segment-3');
+      service.speechEnded('segment-3');
+      expect(service.acceptRawTranscript('segment-3', '周日去美食市场'), isFalse);
+
+      expect(
+        await service.acceptFinalTranscript(
+          'segment-1',
+          'Hey Memo, take a note.',
+          rawTranscript: 'Hey me mo, take a note',
         ),
         isTrue,
       );
+      expect(service.isActive, isTrue);
+      expect(service.activeMemo?.sources, hasLength(2));
+
       expect(
         await service.acceptFinalTranscript(
           'segment-3',
-          'Actually, move the food market to Sunday.',
+          'Go to the food market on Sunday.',
+          rawTranscript: '周日去美食市场',
         ),
+        isTrue,
+      );
+      await _waitFor(() => service.activeMemo?.revision == 2);
+
+      expect(
+        await service.acceptFinalTranscript('segment-4', 'Hey Memo, stop'),
         isTrue,
       );
       await _waitFor(() => !service.isActive);
 
       final memo = service.records.single;
       expect(memo.status, VoiceMemoStatus.finalized);
-      expect(memo.sources, hasLength(3));
-      expect(memo.note, contains('plan a weekend visit next month'));
-      expect(memo.note, contains('move the food market to Sunday'));
+      expect(memo.sources, hasLength(2));
+      expect(memo.note, contains('Plan a weekend visit next month.'));
+      expect(memo.note, contains('Go to the food market on Sunday.'));
     },
   );
-
-  test('five seconds includes the default two-second VAD boundary', () {
-    final production = VoiceMemoService(
-      log: (_, _, {bool isError = false}) {},
-      onChanged: () {},
-      store: VoiceMemoStore(supportDirectory: () async => temp),
-      client: client,
-      modelPathProvider: () async => '/private/synthetic-model.litertlm',
-    );
-
-    expect(production.totalSilenceDuration, const Duration(seconds: 5));
-    expect(
-      production.totalSilenceDuration - production.closedTurnSilenceDuration,
-      const Duration(seconds: 3),
-    );
-  });
 
   test(
-    'new speech cancels silence and a settled turn auto-finalizes',
+    'voice stop waits for pending translation and revision before finalizing',
     () async {
-      service.acceptRawTranscript('segment-1', 'Hey Memo, first item');
-      await service.acceptFinalTranscript('segment-1', 'Hey Memo, first item.');
-      await _waitFor(() => service.activeMemo?.revision == 1);
-
-      service.speechStarted('segment-2');
-      service.speechEnded('segment-2');
-      await Future<void>.delayed(const Duration(milliseconds: 40));
-      service.speechStarted('segment-3');
-      await Future<void>.delayed(const Duration(milliseconds: 60));
+      await service.acceptFinalTranscript('seg-start', 'Hey Memo, take a note');
       expect(service.isActive, isTrue);
 
-      service.acceptRawTranscript('segment-3', 'second item');
-      await service.acceptFinalTranscript('segment-3', 'Second item.');
-      service.speechEnded('segment-3');
+      service.speechStarted('seg-zh');
+      service.acceptRawTranscript('seg-zh', '明天三点开会');
+      service.speechEnded('seg-zh');
+
+      // User says stop while seg-zh is still awaiting English translation.
+      service.speechStarted('seg-stop');
+      service.acceptRawTranscript('seg-stop', 'Hey Memo, stop taking note');
+      service.speechEnded('seg-stop');
+      await service.acceptFinalTranscript(
+        'seg-stop',
+        'Hey Memo, stop taking note',
+      );
+      expect(service.isFinalizing, isTrue);
+      expect(service.isActive, isTrue);
+
+      // Now seg-zh's translation completes.
+      await service.acceptFinalTranscript(
+        'seg-zh',
+        'Meeting tomorrow at 3 PM.',
+        rawTranscript: '明天三点开会',
+      );
       await _waitFor(() => !service.isActive);
 
-      expect(service.records.single.status, VoiceMemoStatus.finalized);
-      expect(service.records.single.sources, hasLength(2));
+      final memo = service.records.single;
+      expect(memo.status, VoiceMemoStatus.finalized);
+      expect(memo.note, contains('Meeting tomorrow at 3 PM.'));
+      expect(memo.sources, hasLength(1));
     },
   );
 
-  test('finalization waits for the last claimed transcript', () async {
-    service.acceptRawTranscript('segment-1', 'Hey Memo, first item');
-    await service.acceptFinalTranscript('segment-1', 'Hey Memo, first item.');
-    await _waitFor(() => service.activeMemo?.revision == 1);
+  test(
+    'discardSegment releases empty noise segments so finalization settles cleanly',
+    () async {
+      await service.acceptFinalTranscript('seg-start', 'Hey Memo, take a note');
+      service.acceptRawTranscript('seg-1', 'First item');
+      await service.acceptFinalTranscript('seg-1', 'First item.');
+      await _waitFor(() => service.activeMemo?.revision == 1);
 
-    service.speechStarted('segment-2');
-    service.speechEnded('segment-2');
-    await _waitFor(() => service.isFinalizing);
-    expect(service.isActive, isTrue);
+      service.speechStarted('seg-noise');
+      service.speechEnded('seg-noise');
 
-    service.acceptRawTranscript('segment-2', 'last rough words');
-    await service.acceptFinalTranscript('segment-2', 'Last clear words.');
-    await _waitFor(() => !service.isActive);
+      await service.acceptFinalTranscript('seg-stop', 'Hey Memo, stop');
+      expect(service.isFinalizing, isTrue);
 
-    expect(service.records.single.note, contains('Last clear words.'));
-  });
+      service.discardSegment('seg-noise');
+      await _waitFor(() => !service.isActive);
+      expect(service.records.single.status, VoiceMemoStatus.finalized);
+    },
+  );
 
-  test('manual finalization saves the current note immediately', () async {
-    service.acceptRawTranscript('segment-1', 'Hey Memo, save this');
-    await service.acceptFinalTranscript('segment-1', 'Hey Memo, save this.');
+  test(
+    'uses Gemma intent classification for natural start and stop phrasing beyond literal keywords',
+    () async {
+      client.scriptedIntents.addAll(const <String>[
+        '{"intent":"start_note","content":""}',
+        '{"intent":"start_note","content":""}',
+        '{"intent":"none","content":""}',
+        '{"intent":"stop_note","content":""}',
+      ]);
+
+      expect(
+        await service.acceptFinalTranscript(
+          'seg-1',
+          'Hey Memo, could you jot everything down for me?',
+          rawTranscript: 'Hey Memo, could you jot everything down for me?',
+        ),
+        isTrue,
+      );
+      expect(service.isActive, isTrue);
+      expect(service.activeMemo?.sources, isEmpty);
+
+      // Repeating a start_note intent while active keeps the session open
+      // without polluting the note.
+      expect(
+        await service.acceptFinalTranscript(
+          'seg-2',
+          'Hey Memo, keep taking notes',
+          rawTranscript: 'Hey Memo, keep taking notes',
+        ),
+        isTrue,
+      );
+      expect(service.isActive, isTrue);
+      expect(service.activeMemo?.sources, isEmpty);
+
+      // A non-stop Hey Memo remark while active continues into the note.
+      expect(
+        await service.acceptFinalTranscript(
+          'seg-3',
+          'Hey Memo, actually move the deadline to Friday',
+          rawTranscript: 'Hey Memo, actually move the deadline to Friday',
+        ),
+        isTrue,
+      );
+      await _waitFor(() => service.activeMemo?.revision == 1);
+      expect(
+        service.activeMemo?.sources.single.memoText,
+        'actually move the deadline to Friday',
+      );
+
+      // Natural stop phrasing classified by Gemma stops the note cleanly.
+      expect(
+        await service.acceptFinalTranscript(
+          'seg-4',
+          'Hey Memo, we are all wrapped up',
+          rawTranscript: 'Hey Memo, we are all wrapped up',
+        ),
+        isTrue,
+      );
+      await _waitFor(() => !service.isActive);
+
+      expect(client.intentRequests, hasLength(4));
+      final memo = service.records.single;
+      expect(memo.status, VoiceMemoStatus.finalized);
+      expect(memo.sources, hasLength(1));
+      expect(
+        memo.note,
+        contains('actually move the deadline to Friday'),
+      );
+      expect(memo.note, isNot(contains('wrapped up')));
+    },
+  );
+
+  test(
+    'falls back to deterministic intent classification when Gemma model is missing',
+    () async {
+      await service.dispose();
+      service = VoiceMemoService(
+        log: (_, message, {bool isError = false}) => logs.add(message),
+        onChanged: () {},
+        store: VoiceMemoStore(supportDirectory: () async => temp),
+        client: client,
+        modelPathProvider: () async => null,
+        finalizationTimeout: const Duration(milliseconds: 500),
+      );
+      await service.initialize();
+
+      expect(
+        await service.acceptFinalTranscript(
+          'seg-start',
+          'Hey Memo, take a note',
+        ),
+        isTrue,
+      );
+      expect(service.isActive, isTrue);
+
+      service.acceptRawTranscript('seg-1', 'Remember to call Alex');
+      await service.acceptFinalTranscript('seg-1', 'Remember to call Alex.');
+
+      expect(
+        await service.acceptFinalTranscript('seg-stop', 'End taking note'),
+        isTrue,
+      );
+      await _waitFor(() => !service.isActive);
+
+      final memo = service.records.single;
+      expect(memo.status, VoiceMemoStatus.finalized);
+      expect(memo.note, 'Remember to call Alex.');
+      expect(memo.errorCode, 'model_missing');
+    },
+  );
+
+  test('manual double-tap finalization saves the current note immediately', () async {
+    await service.acceptFinalTranscript('segment-start', 'Hey Memo, take a note');
+    service.acceptRawTranscript('segment-1', 'save this');
+    await service.acceptFinalTranscript('segment-1', 'Save this.');
     await _waitFor(() => service.activeMemo?.revision == 1);
 
     service.requestFinalize(reason: 'double_tap');
@@ -407,6 +694,137 @@ void main() {
 
     expect(service.records.single.status, VoiceMemoStatus.finalized);
     expect(service.lastFinalizedId, service.records.single.id);
+  });
+
+  test('formats and exports notes as stable Markdown .md files', () async {
+    final now = DateTime.utc(2026, 12, 29, 8, 26, 2, 0, 42);
+    expect(
+      VoiceMemoStore.formatMarkdown(
+        VoiceMemoRecord(
+          id: 'memo-heading',
+          status: VoiceMemoStatus.finalized,
+          note: 'Weekend plan\n- Museum Saturday\n- Market Sunday',
+          sources: const <VoiceMemoSource>[],
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ),
+      '# Weekend plan\n\n- Museum Saturday\n- Market Sunday\n',
+    );
+    expect(
+      VoiceMemoStore.formatMarkdown(
+        VoiceMemoRecord(
+          id: 'memo-existing-heading',
+          status: VoiceMemoStatus.finalized,
+          note: '# Existing Title\n\n- Already formatted',
+          sources: const <VoiceMemoSource>[],
+          revision: 1,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ),
+      '# Existing Title\n\n- Already formatted\n',
+    );
+    expect(
+      VoiceMemoStore.formatMarkdown(
+        VoiceMemoRecord(
+          id: 'memo-fallback',
+          status: VoiceMemoStatus.finalized,
+          note: 'Single fallback sentence.',
+          sources: const <VoiceMemoSource>[],
+          revision: 0,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ),
+      '# Voice Note\n\nSingle fallback sentence.\n',
+    );
+    expect(
+      VoiceMemoStore.formatMarkdown(
+        VoiceMemoRecord(
+          id: 'memo-empty',
+          status: VoiceMemoStatus.listening,
+          note: '',
+          sources: const <VoiceMemoSource>[],
+          revision: 0,
+          createdAt: now,
+          updatedAt: now,
+        ),
+      ),
+      isEmpty,
+    );
+
+    final exportedPaths = <String>[];
+    await service.dispose();
+    service = VoiceMemoService(
+      log: (_, message, {bool isError = false}) => logs.add(message),
+      onChanged: () {},
+      onNoteSaved: exportedPaths.add,
+      store: VoiceMemoStore(supportDirectory: () async => temp),
+      client: client,
+      modelPathProvider: () async => '/private/synthetic-model.litertlm',
+      clock: () => now,
+    );
+    await service.initialize();
+
+    await service.acceptFinalTranscript('seg-start', 'Hey Memo, take a note');
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(exportedPaths, isEmpty);
+
+    await service.acceptFinalTranscript('seg-1', 'Buy green tea.');
+    await _waitFor(() => service.activeMemo?.revision == 1);
+    await service.acceptFinalTranscript('seg-2', 'Book train tickets.');
+    await _waitFor(() => service.activeMemo?.revision == 2);
+    await service.acceptFinalTranscript('seg-stop', 'Hey Memo, stop');
+    await _waitFor(() => !service.isActive);
+
+    final paths = await service.savedMarkdownPaths();
+    expect(paths, hasLength(1));
+    final mdPath = paths.single;
+    expect(mdPath, endsWith('memo-20261229-082602-000042.md'));
+    expect(exportedPaths, isNotEmpty);
+    expect(exportedPaths.toSet(), <String>{mdPath});
+
+    final markdown = File(mdPath).readAsStringSync();
+    expect(markdown, startsWith('# Project note\n\n'));
+    expect(markdown, contains('- Buy green tea.'));
+    expect(markdown, contains('- Book train tickets.'));
+    expect(
+      File(mdPath.replaceFirst(RegExp(r'\.md$'), '.memo.txt')).existsSync(),
+      isFalse,
+    );
+
+    // Backfills .md for a legacy .memo.json record lacking a .md derivative.
+    final legacyRecord = VoiceMemoRecord(
+      id: 'memo-legacy-123',
+      status: VoiceMemoStatus.finalized,
+      note: 'Legacy title\n- Migrated item',
+      sources: const <VoiceMemoSource>[],
+      revision: 1,
+      createdAt: now,
+      updatedAt: now,
+    );
+    File('${temp.path}/workbench/memos/memo-legacy-123.memo.json')
+        .writeAsStringSync('${legacyRecord.encode()}\n');
+    await service.dispose();
+    service = VoiceMemoService(
+      log: (_, _, {bool isError = false}) {},
+      onChanged: () {},
+      store: VoiceMemoStore(supportDirectory: () async => temp),
+      client: client,
+      modelPathProvider: () async => '/private/synthetic-model.litertlm',
+    );
+    await service.initialize();
+    final migratedPaths = await service.savedMarkdownPaths();
+    expect(
+      migratedPaths.any((path) => path.endsWith('memo-legacy-123.md')),
+      isTrue,
+    );
+    expect(
+      File('${temp.path}/workbench/memos/memo-legacy-123.md').readAsStringSync(),
+      '# Legacy title\n\n- Migrated item\n',
+    );
   });
 
   test('restores an unfinished memo as interrupted without resuming', () async {
@@ -462,8 +880,17 @@ Future<void> _waitFor(
 
 final class _FakeGemmaClient implements GemmaCorrectionClient {
   final List<GemmaCorrectionRequest> requests = <GemmaCorrectionRequest>[];
+  final List<String> scriptedIntents = <String>[];
   final List<String> scriptedNotes = <String>[];
   final List<String> scriptedNotesUsed = <String>[];
+
+  List<GemmaCorrectionRequest> get intentRequests => requests
+      .where((request) => request.task == GemmaTextTask.memoIntent)
+      .toList(growable: false);
+
+  List<GemmaCorrectionRequest> get revisionRequests => requests
+      .where((request) => request.task == GemmaTextTask.memoRevision)
+      .toList(growable: false);
 
   @override
   Future<void> prepareEngine({
@@ -474,6 +901,33 @@ final class _FakeGemmaClient implements GemmaCorrectionClient {
   @override
   Future<GemmaCorrectionResult> correct(GemmaCorrectionRequest request) async {
     requests.add(request);
+    if (request.task == GemmaTextTask.memoIntent) {
+      final responseText = scriptedIntents.isNotEmpty
+          ? scriptedIntents.removeAt(0)
+          : () {
+              final memoActive = request.instructions.contains(
+                'currently ACTIVE',
+              );
+              final classified = VoiceMemoService.classifyIntentFallback(
+                request.transcript,
+                memoActive: memoActive,
+              );
+              return jsonEncode(<String, Object>{
+                'intent': classified.intent.wireName,
+                'content': classified.content,
+              });
+            }();
+      return GemmaCorrectionResult(
+        correctedText: responseText,
+        provider: 'gpu',
+        engineLoadMs: 1,
+        inferenceMs: 1,
+        totalMs: 2,
+        timeToFirstTokenMs: 1,
+        prefillTokensPerSecond: 1,
+        decodeTokensPerSecond: 1,
+      );
+    }
     final input = jsonDecode(request.transcript) as Map<String, Object?>;
     final utterances = (input['utterances']! as List<Object?>).cast<String>();
     final note = scriptedNotes.isEmpty
