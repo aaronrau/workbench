@@ -101,6 +101,7 @@ final class SharedAudioExportStore extends ChangeNotifier {
       'workbench-agent-servers.json';
   static const String speakerSignatureRecoveryFileName =
       'workbench-speaker-signatures.wbprofiles';
+  static const String memoSubdirectoryName = '_Memo';
   static const int maximumExportBatchFiles = 32;
   static const int maximumVisibleTranscripts = 100;
   static const int maximumVisibleMessages = 100;
@@ -177,6 +178,13 @@ final class SharedAudioExportStore extends ChangeNotifier {
     transcriptLoadError = null;
     messageLoadError = null;
     notifyListeners();
+  }
+
+  Future<void> ensureMemoFolder() async {
+    if (!_isAndroid || folder == null) {
+      return;
+    }
+    await _channel.invokeMethod<void>('ensureMemoDirectory');
   }
 
   Future<int> exportFiles(Iterable<String> paths) async {

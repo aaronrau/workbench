@@ -726,12 +726,15 @@ internal class SharedHistoryCache(
     }
 
     @Synchronized
-    fun isCurrentExport(source: File): Boolean {
+    fun isCurrentExport(
+        source: File,
+        exportKey: String = source.name,
+    ): Boolean {
         readableDatabase.query(
             TABLE_EXPORTS,
             arrayOf("file_size", "modified_at_millis"),
             "file_name = ?",
-            arrayOf(source.name),
+            arrayOf(exportKey),
             null,
             null,
             null,
@@ -760,12 +763,15 @@ internal class SharedHistoryCache(
     }
 
     @Synchronized
-    fun markExported(source: File) {
+    fun markExported(
+        source: File,
+        exportKey: String = source.name,
+    ) {
         writableDatabase.insertWithOnConflict(
             TABLE_EXPORTS,
             null,
             ContentValues().apply {
-                put("file_name", source.name)
+                put("file_name", exportKey)
                 put("file_size", source.length())
                 put("modified_at_millis", source.lastModified())
             },

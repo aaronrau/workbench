@@ -92,11 +92,12 @@ file followed by atomic rename. The `.md` file is a clean Markdown derivative
 across every revision of the note.
 
 When an Android shared folder is selected under **Tools → File storage**, Work
-Bench automatically exports `<memo-id>.md` (`text/markdown`) to that folder on
-every revision, on finalization, on app startup, and when choosing a shared
-folder so other apps (such as Files, Obsidian, Markor, or sync tools) can read
-and use the note directly. Subsequent startups skip re-exporting unchanged
-notes so edits made in external apps after finalization are preserved.
+Bench creates a `_Memo` subfolder inside that folder (so it sorts at the top in
+Markdown editors such as Slate, Obsidian, or Markor) and automatically exports
+`_Memo/<memo-id>.md` (`text/markdown`) on every revision, on finalization, on
+app startup, and when choosing a shared folder. Subsequent startups skip
+re-exporting unchanged notes so edits made in external apps after finalization
+are preserved.
 
 Gemma receives the prior committed note plus the ordered source utterances. Its
 separate `memo_revision` prompt requires a short title, concise paragraphs or

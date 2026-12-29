@@ -818,9 +818,9 @@ final class _HomePageState extends State<HomePage> {
             const SizedBox(height: 4),
             Text(
               'Choose a device folder for Files-visible WAV audio, text '
-              'transcripts, Markdown voice notes (.md), sent and received '
-              'agent messages, and the correction prompt. Other apps can '
-              'access exported .md notes; private durable copies remain '
+              'transcripts, Markdown voice notes (.md in _Memo), sent and '
+              'received agent messages, and the correction prompt. Other apps '
+              'can access exported .md notes; private durable copies remain '
               'available if shared access is interrupted.',
               style: theme.textTheme.bodyMedium,
             ),

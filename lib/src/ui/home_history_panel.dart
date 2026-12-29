@@ -1524,7 +1524,7 @@ final class _HomeHistoryPanelState extends State<HomeHistoryPanel>
                   '${memo.sources.length} '
                   '${memo.sources.length == 1 ? 'utterance' : 'utterances'} · '
                   '${_savedLabel(context, memo.updatedAt)}'
-                  '${memo.note.trim().isEmpty ? '' : (widget.sharedFolderName == null ? ' · app-only .md' : ' · ${memo.id}.md in ${widget.sharedFolderName}')}'
+                  '${memo.note.trim().isEmpty ? '' : (widget.sharedFolderName == null ? ' · app-only .md' : ' · ${memo.id}.md in ${widget.sharedFolderName}/${SharedAudioExportStore.memoSubdirectoryName}')}'
                   '${memo.errorCode == null ? '' : ' · original retained'}',
                   style: theme.textTheme.bodySmall,
                 ),

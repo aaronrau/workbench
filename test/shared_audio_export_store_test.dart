@@ -124,6 +124,30 @@ void main() {
     ]);
   });
 
+  test('ensures the _Memo subfolder only when a shared folder is active', () async {
+    var ensured = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return switch (call.method) {
+        'currentDirectory' => <String, Object>{'displayName': 'Shared'},
+        'ensureMemoDirectory' => () {
+          ensured++;
+          return null;
+        }(),
+        _ => fail('Unexpected method ${call.method}'),
+      };
+    });
+    final store = SharedAudioExportStore(channel: channel, isAndroid: true);
+    addTearDown(store.dispose);
+
+    expect(SharedAudioExportStore.memoSubdirectoryName, '_Memo');
+    await store.ensureMemoFolder();
+    expect(ensured, 0);
+
+    await store.initialize();
+    await store.ensureMemoFolder();
+    expect(ensured, 1);
+  });
+
   test(
     'reads and writes correction instructions in the shared folder',
     () async {
