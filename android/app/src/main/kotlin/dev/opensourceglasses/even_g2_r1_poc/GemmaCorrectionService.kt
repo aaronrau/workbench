@@ -12,6 +12,7 @@ import android.os.Message
 import android.os.Messenger
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -67,6 +68,7 @@ class GemmaCorrectionService : Service() {
 
     private var engine: Engine? = null
     private var loadedModelPath: String? = null
+    private var loadedAudioEnabled: Boolean = false
     @Volatile
     private var activeConversation: Conversation? = null
 
@@ -116,6 +118,7 @@ class GemmaCorrectionService : Service() {
         val requestId = data.getLong(GemmaCorrectionProtocol.KEY_REQUEST_ID, -1)
         val modelPath = data.getString(GemmaCorrectionProtocol.KEY_MODEL_PATH).orEmpty()
         val modelId = data.getString(GemmaCorrectionProtocol.KEY_MODEL_ID).orEmpty()
+        val enableAudio = data.getBoolean(GemmaCorrectionProtocol.KEY_ENABLE_AUDIO, false)
         if (replyTo == null || requestId < 0 || modelPath.isBlank() || modelId.isBlank()) {
             replyError(
                 replyTo,
@@ -129,7 +132,8 @@ class GemmaCorrectionService : Service() {
         try {
             ensureMemoryAvailable()
             val canonicalModel = validateModelPath(modelPath)
-            val engineLoadMs = ensureEngine(canonicalModel)
+            val engineLoadMs = ensureEngine(canonicalModel, requireAudio = enableAudio)
+            val providerLabel = if (loadedAudioEnabled) "gpu+cpu_audio" else "gpu"
             replyTo.send(
                 Message.obtain(
                     null,
@@ -147,7 +151,8 @@ class GemmaCorrectionService : Service() {
             Log.i(
                 "WorkBench",
                 "[WorkBench][CorrectionNative] state=warm_idle model=$modelId " +
-                    "provider=gpu engine_load_ms=$engineLoadMs reason=preload",
+                    "provider=$providerLabel audio_enabled=$loadedAudioEnabled " +
+                    "engine_load_ms=$engineLoadMs reason=preload",
             )
         } catch (error: Throwable) {
             val code =
@@ -159,7 +164,8 @@ class GemmaCorrectionService : Service() {
             Log.e(
                 "WorkBench",
                 "[WorkBench][CorrectionNative] state=prepare_failed model=$modelId " +
-                    "provider=gpu code=$code error=${oneLine(error)}",
+                    "provider=${if (enableAudio) "gpu+cpu_audio" else "gpu"} " +
+                    "code=$code error=${oneLine(error)}",
             )
             replyError(
                 replyTo,
@@ -179,9 +185,11 @@ class GemmaCorrectionService : Service() {
         val instructions =
             data.getString(GemmaCorrectionProtocol.KEY_INSTRUCTIONS).orEmpty()
         val transcript = data.getString(GemmaCorrectionProtocol.KEY_TRANSCRIPT).orEmpty()
+        val audioPath = data.getString(GemmaCorrectionProtocol.KEY_AUDIO_PATH).orEmpty()
         val task =
             data.getString(GemmaCorrectionProtocol.KEY_TASK)
                 ?: TASK_TRANSCRIPT_CORRECTION
+        val isAudioTask = task == TASK_AUDIO_TRANSLATE_TO_EN
         val timeoutMs =
             data.getLong(GemmaCorrectionProtocol.KEY_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)
                 .coerceIn(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
@@ -193,6 +201,7 @@ class GemmaCorrectionService : Service() {
             instructions.length > MAX_INSTRUCTION_CHARACTERS ||
             transcript.isBlank() ||
             transcript.length > MAX_TRANSCRIPT_CHARACTERS ||
+            (isAudioTask && audioPath.isBlank()) ||
             task !in SUPPORTED_TASKS
         ) {
             replyError(
@@ -219,23 +228,50 @@ class GemmaCorrectionService : Service() {
                         "\n\n<opening>\n$transcript\n</opening>"
                 TASK_TRANSLATE_TO_EN ->
                     "Translate to English:\n\n$transcript"
+                TASK_AUDIO_TRANSLATE_TO_EN ->
+                    transcript
                 else ->
                     "Correct the ASR transcript below. Return only the corrected " +
                         "transcript text.\n\n<transcript>\n$transcript\n</transcript>"
             }
+
+        val canonicalAudioFile: File? =
+            if (isAudioTask) {
+                try {
+                    validateAudioPath(audioPath)
+                } catch (error: Throwable) {
+                    val code =
+                        when (error) {
+                            is SecurityException -> "audio_path"
+                            else -> "invalid_audio"
+                        }
+                    Log.e(
+                        "WorkBench",
+                        "[WorkBench][CorrectionNative] state=rejected model=$modelId " +
+                            "task=$task code=$code error=${oneLine(error)}",
+                    )
+                    replyError(replyTo, requestId, code, oneLine(error))
+                    return
+                }
+            } else {
+                null
+            }
+        val audioBytes = canonicalAudioFile?.length() ?: 0L
+        val estimatedAudioTokens = estimateAudioTokens(audioBytes)
         // LiteRT-LM 0.14.0 does not reject an oversized prompt: it aborts the
         // process from nativeCreateConversation, which kills this service and
         // leaves Android backing off its restart. Refuse the request here so a
         // long prompt stays a recoverable error and the raw transcript keeps
         // its own path.
-        val estimatedPromptTokens = estimatePromptTokens(instructions, userMessage)
+        val estimatedPromptTokens =
+            estimatePromptTokens(instructions, userMessage) + estimatedAudioTokens
         if (estimatedPromptTokens > MAX_PROMPT_TOKENS) {
             Log.e(
                 "WorkBench",
                 "[WorkBench][CorrectionNative] state=rejected model=$modelId " +
                     "code=prompt_too_long estimated_tokens=$estimatedPromptTokens " +
                     "budget=$MAX_PROMPT_TOKENS instruction_chars=${instructions.length} " +
-                    "transcript_chars=${transcript.length}",
+                    "transcript_chars=${transcript.length} audio_bytes=$audioBytes",
             )
             replyError(
                 replyTo,
@@ -246,10 +282,11 @@ class GemmaCorrectionService : Service() {
             return
         }
 
+        val providerLabel = if (isAudioTask) "gpu+cpu_audio" else "gpu"
         try {
             ensureMemoryAvailable()
             val canonicalModel = validateModelPath(modelPath)
-            val engineLoadMs = ensureEngine(canonicalModel)
+            val engineLoadMs = ensureEngine(canonicalModel, requireAudio = isAudioTask)
             val conversation =
                 checkNotNull(engine).createConversation(
                     ConversationConfig(
@@ -280,7 +317,17 @@ class GemmaCorrectionService : Service() {
                         TimeUnit.MILLISECONDS,
                     )
                 val inferenceStart = android.os.SystemClock.elapsedRealtime()
-                val response = conversation.sendMessage(userMessage)
+                val response =
+                    if (canonicalAudioFile != null) {
+                        conversation.sendMessage(
+                            Contents.of(
+                                Content.AudioFile(canonicalAudioFile.path),
+                                Content.Text(userMessage),
+                            ),
+                        )
+                    } else {
+                        conversation.sendMessage(userMessage)
+                    }
                 val inferenceMs =
                     android.os.SystemClock.elapsedRealtime() - inferenceStart
                 if (completed.get()) {
@@ -307,7 +354,7 @@ class GemmaCorrectionService : Service() {
                         )
                         putString(
                             GemmaCorrectionProtocol.KEY_PROVIDER,
-                            "gpu",
+                            providerLabel,
                         )
                         putLong(
                             GemmaCorrectionProtocol.KEY_ENGINE_LOAD_MS,
@@ -346,7 +393,9 @@ class GemmaCorrectionService : Service() {
                 Log.i(
                     "WorkBench",
                     "[WorkBench][CorrectionNative] state=completed model=$modelId " +
-                        "provider=gpu task=$task engine_load_ms=$engineLoadMs " +
+                        "provider=$providerLabel task=$task " +
+                        (if (isAudioTask) "audio_bytes=$audioBytes " else "") +
+                        "engine_load_ms=$engineLoadMs " +
                         "inference_ms=$inferenceMs total_ms=" +
                         (android.os.SystemClock.elapsedRealtime() - totalTimer) +
                         " ttft_ms=" +
@@ -366,7 +415,7 @@ class GemmaCorrectionService : Service() {
                 Log.i(
                     "WorkBench",
                     "[WorkBench][CorrectionNative] state=warm_idle model=$modelId " +
-                        "provider=gpu reason=conversation_closed",
+                        "provider=$providerLabel reason=conversation_closed",
                 )
             }
         } catch (error: Throwable) {
@@ -380,7 +429,7 @@ class GemmaCorrectionService : Service() {
             Log.e(
                 "WorkBench",
                 "[WorkBench][CorrectionNative] state=failed model=$modelId " +
-                    "provider=gpu task=$task code=$code error=${oneLine(error)}",
+                    "provider=$providerLabel task=$task code=$code error=${oneLine(error)}",
             )
             // A cancelled or failed conversation can leave the engine holding
             // partial native state. Reload it for the next segment rather than
@@ -404,11 +453,31 @@ class GemmaCorrectionService : Service() {
         return model.path
     }
 
-    private fun ensureEngine(modelPath: String): Long {
-        if (engine?.isInitialized() == true && loadedModelPath == modelPath) {
+    private fun validateAudioPath(audioPath: String): File {
+        val audio = File(audioPath).canonicalFile
+        val root = File(filesDir, "workbench/audio").canonicalFile
+        if (!audio.isFile ||
+            !audio.path.startsWith("${root.path}${File.separator}") ||
+            audio.extension.lowercase() != "wav" ||
+            audio.length() <= WAV_HEADER_BYTES ||
+            audio.length() > MAX_AUDIO_FILE_BYTES
+        ) {
+            throw SecurityException("The speech WAV file is unavailable.")
+        }
+        return audio
+    }
+
+    private fun ensureEngine(
+        modelPath: String,
+        requireAudio: Boolean = false,
+    ): Long {
+        if (engine?.isInitialized() == true &&
+            loadedModelPath == modelPath &&
+            (!requireAudio || loadedAudioEnabled)
+        ) {
             return 0
         }
-        releaseEngine("model_reload")
+        releaseEngine(if (requireAudio) "audio_backend_reload" else "model_reload")
         val cache = File(cacheDir, "gemma-litertlm").apply { mkdirs() }
         val timer = android.os.SystemClock.elapsedRealtime()
         val candidate =
@@ -416,6 +485,7 @@ class GemmaCorrectionService : Service() {
                 EngineConfig(
                     modelPath = modelPath,
                     backend = Backend.GPU(),
+                    audioBackend = if (requireAudio) Backend.CPU() else null,
                     maxNumTokens = MAX_NUM_TOKENS,
                     cacheDir = cache.path,
                 ),
@@ -428,11 +498,14 @@ class GemmaCorrectionService : Service() {
         }
         engine = candidate
         loadedModelPath = modelPath
+        loadedAudioEnabled = requireAudio
         val elapsed = android.os.SystemClock.elapsedRealtime() - timer
         Log.i(
             "WorkBench",
             "[WorkBench][CorrectionNative] state=ready runtime=litertlm-0.14.0 " +
-                "provider=gpu engine_load_ms=$elapsed",
+                "provider=${if (requireAudio) "gpu+cpu_audio" else "gpu"} " +
+                "audio_backend=${if (requireAudio) "cpu" else "none"} " +
+                "engine_load_ms=$elapsed",
         )
         return elapsed
     }
@@ -440,6 +513,17 @@ class GemmaCorrectionService : Service() {
     private fun estimatePromptTokens(instructions: String, userMessage: String): Int {
         val characters = instructions.length + userMessage.length
         return characters / CHARACTERS_PER_TOKEN + CHAT_TEMPLATE_TOKENS
+    }
+
+    private fun estimateAudioTokens(audioBytes: Long): Int {
+        if (audioBytes <= WAV_HEADER_BYTES) {
+            return 0
+        }
+        val pcmBytes = audioBytes - WAV_HEADER_BYTES
+        val audioSeconds = (pcmBytes + PCM_16KHZ_MONO_BYTES_PER_SECOND - 1) /
+            PCM_16KHZ_MONO_BYTES_PER_SECOND
+        return (audioSeconds * AUDIO_TOKENS_PER_SECOND_UPPER_BOUND + AUDIO_OVERHEAD_TOKENS)
+            .toInt()
     }
 
     private fun ensureMemoryAvailable() {
@@ -458,6 +542,7 @@ class GemmaCorrectionService : Service() {
         engine?.runCatching { close() }
         engine = null
         loadedModelPath = null
+        loadedAudioEnabled = false
         Log.i(
             "WorkBench",
             "[WorkBench][CorrectionNative] state=released reason=$reason",
@@ -521,6 +606,7 @@ class GemmaCorrectionService : Service() {
         private const val TASK_MEMO_INTENT = "memo_intent"
         private const val TASK_MEMO_REVISION = "memo_revision"
         private const val TASK_TRANSLATE_TO_EN = "translate_to_en"
+        private const val TASK_AUDIO_TRANSLATE_TO_EN = "audio_translate_to_en"
         private val SUPPORTED_TASKS =
             setOf(
                 TASK_TRANSCRIPT_CORRECTION,
@@ -528,7 +614,13 @@ class GemmaCorrectionService : Service() {
                 TASK_MEMO_INTENT,
                 TASK_MEMO_REVISION,
                 TASK_TRANSLATE_TO_EN,
+                TASK_AUDIO_TRANSLATE_TO_EN,
             )
+        private const val WAV_HEADER_BYTES = 44L
+        private const val PCM_16KHZ_MONO_BYTES_PER_SECOND = 32_000L
+        private const val MAX_AUDIO_FILE_BYTES = 1_200_000L
+        private const val AUDIO_TOKENS_PER_SECOND_UPPER_BOUND = 10L
+        private const val AUDIO_OVERHEAD_TOKENS = 32L
         private const val RUNNING_LOW_MEMORY_LEVEL = 10
         private const val RUNNING_CRITICAL_MEMORY_LEVEL = 15
         private const val DEFAULT_TIMEOUT_MS = 30_000L

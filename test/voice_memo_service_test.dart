@@ -896,6 +896,7 @@ final class _FakeGemmaClient implements GemmaCorrectionClient {
   Future<void> prepareEngine({
     required String modelPath,
     required String modelId,
+    bool enableAudio = false,
   }) async {}
 
   @override

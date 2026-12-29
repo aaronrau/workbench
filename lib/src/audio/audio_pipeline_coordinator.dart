@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import '../startup/startup_state.dart';
 import 'capture_journal.dart';
 import 'continuous_transcript_store.dart';
+import 'gemma_audio_transcription_supervisor.dart';
 import 'gemma_correction_client.dart';
 import 'gemma_model.dart';
 import 'inference_capabilities.dart';
@@ -270,7 +271,7 @@ final class AudioPipelineCoordinator {
         : '$processor · $pendingMossWindows queued · last ${(decode / 1000).toStringAsFixed(1)}s / ${(audio / 1000).toStringAsFixed(1)}s audio';
   }
 
-  TranscriptionSupervisor? _transcription;
+  AudioTranscriptionSupervisor? _transcription;
   TranscriptCorrectionSupervisor? _correction;
   TranscriptCorrectionSupervisor? _mossHistoryCorrection;
   TranscriptTurnAssembler? _transcriptTurnAssembler;
@@ -444,12 +445,10 @@ final class AudioPipelineCoordinator {
       _transcriptTurnAssembler = TranscriptTurnAssembler(
         store: ContinuousTranscriptStore(speechPath: _speechPath!),
       );
-      _transcription = TranscriptionSupervisor(
+      _transcription = _newTranscriptionSupervisor(
         model: paths.transcription,
         speechPath: _speechPath!,
         providers: capabilities.providers,
-        onTranscript: _onTranscript,
-        onStatus: _transcriptionStatus,
       );
       _transcriptionPaths = paths.transcription;
       activeModelId = paths.transcription.definition.id;
@@ -2262,11 +2261,19 @@ final class AudioPipelineCoordinator {
     }
   }
 
-  TranscriptionSupervisor _newTranscriptionSupervisor({
+  AudioTranscriptionSupervisor _newTranscriptionSupervisor({
     required TranscriptionModelPaths model,
     required String speechPath,
     required List<String> providers,
   }) {
+    if (model.definition.architecture == SpeechModelArchitecture.gemmaAudio) {
+      return GemmaAudioTranscriptionSupervisor(
+        model: model,
+        speechPath: speechPath,
+        onTranscript: _onTranscript,
+        onStatus: _transcriptionStatus,
+      );
+    }
     return TranscriptionSupervisor(
       model: model,
       speechPath: speechPath,

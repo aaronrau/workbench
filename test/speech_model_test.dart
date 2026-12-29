@@ -28,6 +28,8 @@ void main() {
     );
     expect(speechModelForId('sense-voice-small'), same(senseVoiceSmallModel));
     expect(speechModelForId('sensevoice'), same(senseVoiceSmallModel));
+    expect(speechModelForId('gemma-4-e4b-audio'), same(gemma4E4bAudioModel));
+    expect(speechModelForId('gemma-audio'), same(gemma4E4bAudioModel));
   });
 
   test('Nano uses the pinned Android arm64 decoder and explicit CPU', () {
@@ -47,6 +49,14 @@ void main() {
     expect(sv.supportsAbi(Abi.androidArm64), isTrue);
     const candidates = ['nnapi', 'cpu'];
     expect(sv.providersFor(candidates), ['cpu']);
+  });
+
+  test('Gemma 4 E4B Audio targets Android arm64 and reports explicit gpu+cpu_audio provider', () {
+    const gemmaAudio = gemma4E4bAudioModel;
+    expect(availableSpeechModels, contains(gemmaAudio));
+    expect(gemmaAudio.supportsAbi(Abi.androidArm64), isTrue);
+    expect(gemmaAudio.supportsAbi(Abi.linuxX64), isFalse);
+    expect(gemmaAudio.providersFor(const ['nnapi', 'cpu']), ['gpu+cpu_audio']);
   });
 
   test('rejects an unknown persisted model id', () {

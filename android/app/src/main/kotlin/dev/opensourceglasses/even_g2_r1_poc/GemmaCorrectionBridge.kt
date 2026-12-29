@@ -125,6 +125,7 @@ internal class GemmaCorrectionBridge(
     ) {
         val modelPath = call.argument<String>("modelPath")
         val modelId = call.argument<String>("modelId")
+        val enableAudio = call.argument<Boolean>("enableAudio") ?: false
         if (modelPath == null || modelId == null) {
             result.error(
                 "invalid_request",
@@ -139,6 +140,7 @@ internal class GemmaCorrectionBridge(
                 putLong(GemmaCorrectionProtocol.KEY_REQUEST_ID, requestId)
                 putString(GemmaCorrectionProtocol.KEY_MODEL_PATH, modelPath)
                 putString(GemmaCorrectionProtocol.KEY_MODEL_ID, modelId)
+                putBoolean(GemmaCorrectionProtocol.KEY_ENABLE_AUDIO, enableAudio)
             }
         val message =
             Message.obtain(
@@ -159,6 +161,7 @@ internal class GemmaCorrectionBridge(
         val modelId = call.argument<String>("modelId")
         val instructions = call.argument<String>("instructions")
         val transcript = call.argument<String>("transcript")
+        val audioPath = call.argument<String>("audioPath")
         val timeoutMs = call.argument<Number>("timeoutMs")?.toLong()
         val task =
             call.argument<String>("task") ?: "transcript_correction"
@@ -186,6 +189,9 @@ internal class GemmaCorrectionBridge(
                     instructions,
                 )
                 putString(GemmaCorrectionProtocol.KEY_TRANSCRIPT, transcript)
+                if (audioPath != null) {
+                    putString(GemmaCorrectionProtocol.KEY_AUDIO_PATH, audioPath)
+                }
                 putLong(GemmaCorrectionProtocol.KEY_TIMEOUT_MS, timeoutMs)
                 putString(GemmaCorrectionProtocol.KEY_TASK, task)
             }

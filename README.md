@@ -105,8 +105,11 @@ gesture checks, custom firmware options and recovery limits.
   qualification). Selected-agent Listen Mode uses its separate one-second
   VAD-inactive endpoint for each STT audio chunk while its manual session stays
   open. [Cohere Transcribe 2 Nano](#install-cohere-transcribe-2-nano) is the
-  default on Android arm64. Other choices include Parakeet 0.6B, Parakeet
-  110M and Tiny Whisper. Work Bench remembers your selection across updates.
+  default on Android arm64. Other choices include **Gemma 4 E4B Audio (1-step
+  EN)** (uses the already-staged Gemma 4 E4B model's audio encoder on CPU plus
+  GPU decoder to transcribe English or translate non-English speech directly to
+  English in one step), SenseVoice Small, Parakeet 0.6B, Parakeet 110M and Tiny
+  Whisper. Work Bench remembers your selection across updates.
 - Lets Android users choose a shared device folder for Files-visible speech
   WAVs plus separate `.raw.txt`, `.corrected.txt`, and optional
   `.conversation.txt` transcripts. The existing **Messages** tab continues to

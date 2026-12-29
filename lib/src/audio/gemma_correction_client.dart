@@ -7,7 +7,8 @@ enum GemmaTextTask {
   wakeMatch('wake_match'),
   memoIntent('memo_intent'),
   memoRevision('memo_revision'),
-  translateToEn('translate_to_en');
+  translateToEn('translate_to_en'),
+  audioTranslateToEn('audio_translate_to_en');
 
   const GemmaTextTask(this.wireName);
 
@@ -21,6 +22,7 @@ final class GemmaCorrectionRequest {
     required this.instructions,
     required this.transcript,
     required this.timeoutMs,
+    this.audioPath,
     this.task = GemmaTextTask.transcriptCorrection,
   });
 
@@ -28,6 +30,7 @@ final class GemmaCorrectionRequest {
   final String modelId;
   final String instructions;
   final String transcript;
+  final String? audioPath;
   final int timeoutMs;
   final GemmaTextTask task;
 }
@@ -68,6 +71,7 @@ abstract interface class GemmaCorrectionClient {
   Future<void> prepareEngine({
     required String modelPath,
     required String modelId,
+    bool enableAudio = false,
   });
   Future<GemmaCorrectionResult> correct(GemmaCorrectionRequest request);
   Future<void> releaseEngine();
@@ -89,6 +93,7 @@ final class PlatformGemmaCorrectionClient implements GemmaCorrectionClient {
   Future<void> prepareEngine({
     required String modelPath,
     required String modelId,
+    bool enableAudio = false,
   }) async {
     if (!_isAndroid) {
       throw UnsupportedError(
@@ -100,8 +105,9 @@ final class PlatformGemmaCorrectionClient implements GemmaCorrectionClient {
           .invokeMethod<void>('prepareEngine', <String, Object>{
             'modelPath': modelPath,
             'modelId': modelId,
+            'enableAudio': enableAudio,
           })
-          .timeout(const Duration(seconds: 30));
+          .timeout(Duration(seconds: enableAudio ? 60 : 30));
     } on PlatformException catch (error) {
       throw GemmaCorrectionClientException(error.code);
     }
@@ -122,6 +128,7 @@ final class PlatformGemmaCorrectionClient implements GemmaCorrectionClient {
             'modelId': request.modelId,
             'instructions': request.instructions,
             'transcript': request.transcript,
+            if (request.audioPath != null) 'audioPath': request.audioPath!,
             'timeoutMs': request.timeoutMs,
             'task': request.task.wireName,
           })

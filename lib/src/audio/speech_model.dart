@@ -6,6 +6,7 @@ enum SpeechModelArchitecture {
   transducer,
   cohereTranscribe,
   senseVoice,
+  gemmaAudio,
 }
 
 final class SpeechModelDefinition {
@@ -41,15 +42,19 @@ final class SpeechModelDefinition {
   final String? joinerSha256;
   final String? bundledAssetDirectory;
 
-  // Only the vendored Android arm64 runtime understands the v2 prompt.
+  // Only the vendored Android arm64 runtime understands the v2 prompt, and
+  // Gemma 4 E4B LiteRT-LM audio is packaged for Android arm64.
   bool supportsAbi(Abi abi) =>
-      architecture != SpeechModelArchitecture.cohereTranscribe ||
+      (architecture != SpeechModelArchitecture.cohereTranscribe &&
+          architecture != SpeechModelArchitecture.gemmaAudio) ||
       abi == Abi.androidArm64;
 
   List<String> providersFor(List<String> candidates) =>
       architecture == SpeechModelArchitecture.cohereTranscribe ||
           architecture == SpeechModelArchitecture.senseVoice
       ? const ['cpu']
+      : architecture == SpeechModelArchitecture.gemmaAudio
+      ? const ['gpu+cpu_audio']
       : candidates;
 }
 
@@ -126,8 +131,20 @@ const senseVoiceSmallModel = SpeechModelDefinition(
       'f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc',
 );
 
+const gemma4E4bAudioModel = SpeechModelDefinition(
+  id: 'gemma-4-e4b-audio',
+  displayName: 'Gemma 4 E4B Audio (1-step EN)',
+  architecture: SpeechModelArchitecture.gemmaAudio,
+  modelFile: 'gemma-4-E4B-it.litertlm',
+  modelSha256:
+      '0b2a8980ce155fd97673d8e820b4d29d9c7d99b8fa6806f425d969b145bd52e0',
+  tokensFile: '',
+  tokensSha256: '',
+);
+
 const availableSpeechModels = <SpeechModelDefinition>[
   cohereTranscribe2NanoModel,
+  gemma4E4bAudioModel,
   senseVoiceSmallModel,
   parakeet06bModel,
   parakeet110mModel,
@@ -167,6 +184,9 @@ SpeechModelDefinition? speechModelForId(String? id) {
     'sense-voice-small' ||
     'sensevoice-small' ||
     'sensevoice' => senseVoiceSmallModel,
+    'gemma-4-e4b-audio' ||
+    'gemma-audio' ||
+    'gemma4-audio' => gemma4E4bAudioModel,
     _ => null,
   };
 }

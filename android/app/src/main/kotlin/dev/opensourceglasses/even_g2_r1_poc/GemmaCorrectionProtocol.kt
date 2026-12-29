@@ -12,6 +12,8 @@ internal object GemmaCorrectionProtocol {
     const val KEY_MODEL_ID = "modelId"
     const val KEY_INSTRUCTIONS = "instructions"
     const val KEY_TRANSCRIPT = "transcript"
+    const val KEY_AUDIO_PATH = "audioPath"
+    const val KEY_ENABLE_AUDIO = "enableAudio"
     const val KEY_TIMEOUT_MS = "timeoutMs"
     const val KEY_TASK = "task"
     const val KEY_CORRECTED_TEXT = "correctedText"
